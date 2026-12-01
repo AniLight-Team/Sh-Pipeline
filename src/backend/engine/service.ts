@@ -1593,7 +1593,7 @@ export class PipelineEngineService {
             if (typeof item.tsukihime_episode_no === "number" && existing.tsukihime_episode_no == null) {
               existing.tsukihime_episode_no = item.tsukihime_episode_no;
             }
-            if (Array.isArray(item.audiolangs) && item.audiolangs.length > 0 && !existing.audiolangs?.length) {
+            if (Array.isArray(item.audiolangs) && (existing.audiolangs === undefined || (item.audiolangs.length > 0 && existing.audiolangs.length === 0))) {
               existing.audiolangs = item.audiolangs;
             }
             if (Array.isArray(item.sublangs) && (existing.sublangs === undefined || (item.sublangs.length > 0 && existing.sublangs.length === 0))) {
@@ -2007,8 +2007,13 @@ export class PipelineEngineService {
       }
 
       const attemptedPrimaries = new Set<string>();
+      const MAX_BUNDLE_ATTEMPTS = 10;
       const prepareCandidateBatch = async () => {
-        if (captionsOnly || manualTorrentId) return policyDecision.allowedBundles;
+        if (captionsOnly || manualTorrentId) {
+          return policyDecision.allowedBundles.filter(
+            bundle => !attemptedPrimaries.has(torrentIdentityKey(bundle.primaryEntry.item)),
+          );
+        }
         while (true) {
           const allowed = this.filterCandidateBundlesByPolicy(topBundles, effectivePolicy, forcedMode).allowedBundles;
           const candidates = allowed.filter(bundle => !attemptedPrimaries.has(torrentIdentityKey(bundle.primaryEntry.item))).slice(0, 4);
@@ -2029,14 +2034,19 @@ export class PipelineEngineService {
       let tracksConfig: [string, number][] = [];
       let extractedSubs: ExtractedSubtitleTrack[] = [];
 
-      // Try up to four bundles per search pass in strict waterfall order:
-      // Solo Tier 1 (h264_multi) -> Solo Tier 2 (h264_single_1080p) -> Solo Tier 3 (hevc_av1_gpu) -> Selective-Batch fallbacks
-      for (let bIdx = 0; ; bIdx++) {
-        if (bIdx >= downloadBundles.length && searchAlternateProviders) {
-          const search = searchAlternateProviders;
-          searchAlternateProviders = undefined;
-          await search(attemptedPrimaries);
-          downloadBundles.push(...await prepareCandidateBatch());
+      // Try bundles in strict waterfall order, falling through remaining bundles and alternate providers
+      // if a candidate fails to download, lacks requested audio, or lacks usable English subtitles.
+      for (let bIdx = 0; bIdx < MAX_BUNDLE_ATTEMPTS; bIdx++) {
+        if (bIdx >= downloadBundles.length) {
+          const moreFromCurrent = await prepareCandidateBatch();
+          if (moreFromCurrent.length > 0) {
+            downloadBundles.push(...moreFromCurrent);
+          } else if (searchAlternateProviders) {
+            const search = searchAlternateProviders;
+            searchAlternateProviders = undefined;
+            await search(attemptedPrimaries);
+            downloadBundles.push(...await prepareCandidateBatch());
+          }
         }
         if (bIdx >= downloadBundles.length) break;
         const bundle = downloadBundles[bIdx];
@@ -2066,6 +2076,7 @@ export class PipelineEngineService {
 
         if (dlRes.ok) {
           downloadedPaths.add(dlRes.stagedPath);
+          const candidateSubsDir = path.join(tempSubsDir, `cand_${bIdx}`);
           try {
             const probe = await inspectMkvStreamsSync(dlRes.stagedPath);
             if (probe.video.length === 0) throw new Error("No video stream in candidate");
@@ -2074,9 +2085,17 @@ export class PipelineEngineService {
               if (manualTorrentId) nonRetryableManualError = true;
               throw new Error("Requested audio language is missing");
             }
-            const candidateSubs = await subtitles.extractSubtitlesFromMkv(dlRes.stagedPath, tempSubsDir, probe);
-            const hasFullCaptions = candidateSubs.some(track => track.role !== "signs");
-            const verifiedTracks = tracks.filter(([type]) => type !== "sub" || hasFullCaptions);
+            const candidateSubs = await subtitles.extractSubtitlesFromMkv(dlRes.stagedPath, candidateSubsDir, probe);
+            const hasEnglishFullCaptions = SubtitleManager.hasUsableEnglishSubtitles(candidateSubs);
+            const hasSubTrack = tracks.some(([type]) => type === "sub");
+            if (wantsSub && !hasEnglishFullCaptions && (isSubOnly || hasSubTrack || captionsOnly)) {
+              if (manualTorrentId) nonRetryableManualError = true;
+              const foundSummary = candidateSubs.length > 0
+                ? candidateSubs.map(track => `${track.language}(${track.role})`).join(", ")
+                : "none";
+              throw new Error(`Candidate has no usable English subtitles (found: ${foundSummary})`);
+            }
+            const verifiedTracks = tracks.filter(([type]) => type !== "sub" || hasEnglishFullCaptions);
             if (verifiedTracks.length === 0 || (captionsOnly && candidateSubs.length === 0)) {
               if (manualTorrentId) nonRetryableManualError = true;
               throw new Error("Candidate has no usable captions for the requested language");
@@ -2088,6 +2107,7 @@ export class PipelineEngineService {
             lastCandidateErr = error;
             log.warn("PipelineEngine", `[Job #${job.id}] Rejecting ${primaryEntry.item.title}: ${String(error)}`);
             await fs.promises.unlink(dlRes.stagedPath).catch(() => {});
+            await fs.promises.rm(candidateSubsDir, { recursive: true, force: true }).catch(() => {});
             continue;
           }
 

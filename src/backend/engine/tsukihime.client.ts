@@ -454,8 +454,10 @@ export class TsukihimeClient {
         if (!previous || ReleaseFilter.hasWatermarkedSource(item.title)) torrents.set(hash, item);
         else if (!ReleaseFilter.hasWatermarkedSource(previous.title)) {
           previous.tsukihime_episode_no ??= item.tsukihime_episode_no;
-          if (!previous.audiolangs?.length) previous.audiolangs = item.audiolangs;
-          if (!previous.sublangs?.length) previous.sublangs = item.sublangs;
+          if (previous.audiolangs === undefined && item.audiolangs !== undefined) previous.audiolangs = item.audiolangs;
+          else if (item.audiolangs?.length && !previous.audiolangs?.length) previous.audiolangs = item.audiolangs;
+          if (previous.sublangs === undefined && item.sublangs !== undefined) previous.sublangs = item.sublangs;
+          else if (item.sublangs?.length && !previous.sublangs?.length) previous.sublangs = item.sublangs;
           previous.group_name ??= item.group_name;
         }
       }
@@ -555,8 +557,8 @@ export class TsukihimeClient {
       seeders,
       leechers: Math.max(enriched.leechers ?? 0, item.leechers ?? 0),
       tsukihime_seeders_known: enriched.tsukihime_seeders_known || item.tsukihime_seeders_known,
-      audiolangs: enriched.audiolangs?.length ? enriched.audiolangs : item.audiolangs,
-      sublangs: enriched.sublangs?.length ? enriched.sublangs : item.sublangs,
+      audiolangs: enriched.audiolangs?.length ? enriched.audiolangs : (item.audiolangs ?? enriched.audiolangs),
+      sublangs: enriched.sublangs?.length ? enriched.sublangs : (item.sublangs ?? enriched.sublangs),
       group_name: item.group_name ?? enriched.group_name,
     };
   }

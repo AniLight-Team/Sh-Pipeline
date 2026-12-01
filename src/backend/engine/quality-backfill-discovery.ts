@@ -197,5 +197,9 @@ export async function findBackfillTorrents(job: BackfillSearch): Promise<Release
   const ranked = [...candidates.values()].sort((a, b) => b.score - a.score).slice(0, 4);
   const hydrated = await TsukihimeClient.hydrateCandidates(ranked.map(({ item, effectiveEp }) => [item, effectiveEp]));
   return ranked.map((entry, index) => ({ ...entry, item: hydrated[index][0] }))
-    .filter(({ item }) => !ReleaseFilter.hasWatermarkedSource(item.title) && item.seeders !== 0);
+    .filter(({ item, effectiveEp }) =>
+      !ReleaseFilter.hasWatermarkedSource(item.title) &&
+      item.seeders !== 0 &&
+      ReleaseFilter.scoreTorrent(item, effectiveEp, type, knownTitles, expectedEpisodes) > 0,
+    );
 }

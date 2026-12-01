@@ -59,6 +59,8 @@ export interface ParsedReleaseTitle {
   isEnglishDub: boolean;
   lacksSubtitles: boolean;
   isForeign: boolean;
+  hasConfirmedEnglishSub?: boolean;
+  hasForeignBranding?: boolean;
   isCam: boolean;
   isBluray: boolean;
   isWeb: boolean;

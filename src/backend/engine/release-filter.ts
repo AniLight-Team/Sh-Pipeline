@@ -32,12 +32,41 @@ export class ReleaseFilter {
   ]);
 
   public static readonly NON_ENGLISH_TAGS = new Set([
-    "ita", "italian", "vostfr", "french", "german", "deutsch", "ger",
-    "rus", "russian", "castellano", "latino", "pt-br", "portuguese",
-    "mandarin", "cht", "chs", "taiwan", "spanish", "esp", "hindi",
-    "arabic", "polish", "turkish", "indonesian", "thai", "vietnamese",
-    "korean", "kor", "ko", "hangul",
+    "ita", "italian", "italiano", "vostfr", "vostf", "subfrench", "truefrench",
+    "french", "francais", "français", "vff", "vfq", "vf2", "frsub", "frenchsub",
+    "frdub", "dubfr", "german", "deutsch", "ger", "deu", "gersub", "subger",
+    "gerdub", "dubger", "subde", "desub", "rus", "russian", "russub", "subrus",
+    "rusdub", "dubrus", "castellano", "latino", "pt-br", "portuguese", "portugues",
+    "português", "subpt", "ptsub", "subbr", "dubpt", "mandarin", "cht", "chs",
+    "big5", "taiwan", "spanish", "espanol", "español", "esp", "subesp", "espsub",
+    "espdub", "dubesp", "vose", "subita", "itasub", "itadub", "dubita", "hindi",
+    "arabic", "ara", "subar", "arsub", "dubar", "polish", "napisy", "subpl",
+    "plsub", "turkish", "subtr", "indonesian", "subid", "thai", "subth",
+    "vietnamese", "subvi", "korean", "kor", "ko", "hangul", "fre", "fra", "spa",
+    "por", "sublat", "dublat", "subcast", "subro", "subhu", "subcz", "subnl",
+    "fandub",
   ]);
+
+  private static readonly FOREIGN_TOKEN_PATTERN =
+    /\b(?:subfrench|truefrench|vostfr|vostf|vff|vfq|vf2|frsub|frenchsub|fr[\s._-]*sub|sub[\s._-]*fr|frdub|dubfr|french|fran[cç]ais|fre|fra|subesp|espsub|esp[\s._-]*sub|sub[\s._-]*esp|espdub|dubesp|castellano|latino|spanish|espa[nñ]ol|esp|spa|vose|subita|itasub|ita[\s._-]*sub|sub[\s._-]*ita|itadub|dubita|italian|italiano|ita|subger|gersub|ger[\s._-]*sub|sub[\s._-]*ger|subde|desub|gerdub|dubger|german|deutsch|ger|deu|subrus|russub|rus[\s._-]*sub|sub[\s._-]*rus|rusdub|dubrus|russian|rus|subpt|ptsub|sub[\s._-]*pt|subbr|dubpt|pt-?br|portuguese|portugu[eê]s|por|subar|arsub|sub[\s._-]*ar|dubar|arabic|ara|subpl|plsub|sub[\s._-]*pl|napisy|polish|subtr|turkish|subid|indonesian|subth|thai|subvi|vietnamese|hindi|mandarin|taiwan|korean|kor|hangul|cht|chs|big5|sublat|dublat|subcast|subro|subhu|subcz|subnl|fandub)\b/i;
+
+  private static readonly FOREIGN_PHRASE_PATTERN =
+    /\b(?:sub(?:s|titles?)?[\s._-]+(?:esp(?:a[nñ]ol)?|fr(?:ench|an[cç]ais)?|ita(?:lian[o]?)?|ger(?:man)?|deu(?:tsch)?|rus(?:sian)?|pt(?:-?br)?|por(?:tuguese)?|ar(?:abic)?|pl|pol(?:ish)?|tr|turk(?:ish)?|id|indo(?:nesian)?|th|thai|vi|viet(?:namese)?|lat(?:ino)?|cast(?:ellano)?)|napisy[\s._-]+pl)\b|(?:简繁内封|简日|繁日|双语字幕|中文字幕|日本語字幕)/iu;
+
+  private static readonly FOREIGN_BRACKETED_CODE_PATTERN =
+    /\[\s*(?:vf|fr|de|es|it|ru|ar|pt|pl|tr|br|id|th|vi|lat|ko)\s*\]|(?:^|[\[\(\|,\/])\s*(?:vf|vff|vfq|vf\/vostfr|vostfr|vostf|subfrench|truefrench)(?=\s*[\]\)\|,\/]|$)/i;
+
+  private static readonly PRIMARY_FOREIGN_BRAND_PATTERN =
+    /\b(?:subfrench|truefrench|vff|vfq|vf2|frsub|frenchsub|frdub|dubfr|french|fran[cç]ais|vostf|subesp|espsub|espdub|castellano|vose|subita|itasub|itadub|subger|gersub|gerdub|subde|subrus|russub|rusdub|subpt|subbr|subar|subpl|napisy|tsundere-raws)\b|(?:^|[\[\(\|,\/])\s*vf(?=\s*[\]\)\|,\/]|$)/i;
+
+  private static readonly EXPLICIT_ENGLISH_SUB_TAG_PATTERN =
+    /\b(?:eng(?:lish)?[\s._-]*(?:sub(?:s|bed|titles?)?|softsubs?|captions?)|en[\s._-]*subs?|e[\s._-]*subs?|esubs?)\b|[\[\(]\s*eng\s*[\]\)]/i;
+
+  private static readonly EXPLICIT_ENGLISH_AUDIO_TAG_PATTERN =
+    /\b(?:eng(?:lish)?[\s._-]*(?:dub(?:bed)?|audio)|en[\s._-]*dub|simuldub)\b|[\[\(]\s*(?:eng(?:lish)?[\s._-]*)?dub\s*[\]\)]/i;
+
+  private static readonly MULTI_SUB_TAG_PATTERN =
+    /\b(?:multi[\s._-]*subs?|multiple[\s._-]*subtitles?)\b/i;
 
   public static readonly DUAL_AUDIO_TAGS = new Set([
     "dual audio", "dual-audio", "multi-dub", "multi-audio",
@@ -580,6 +609,53 @@ export class ReleaseFilter {
     return s;
   }
 
+  private static stripKnownTitlesForLanguageCheck(
+    title: string,
+    knownTitles?: (string | null | undefined)[],
+  ): string {
+    let result = title.normalize("NFKC");
+    if (!knownTitles?.length) return result;
+
+    const parts = new Set<string>();
+    for (const raw of knownTitles) {
+      const cleaned = raw?.normalize("NFKC").trim();
+      if (!cleaned) continue;
+      parts.add(cleaned);
+      const colon = cleaned.match(/^([^:]+):\s*(.+)$/);
+      if (colon) {
+        if (colon[1].trim().length >= 4) parts.add(colon[1].trim());
+        if (colon[2].trim().length >= 4) parts.add(colon[2].trim());
+      }
+    }
+
+    for (const part of [...parts].sort((a, b) => b.length - a.length)) {
+      const tokens = part
+        .replace(/['’`]/g, "")
+        .split(/[^\p{L}\p{M}\p{N}]+/u)
+        .filter(Boolean)
+        .map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      if (tokens.length === 0) continue;
+      const rx = new RegExp(
+        `(?<![\\p{L}\\p{N}])${tokens.join("[\\s'’`._:\\-–—]+")}(?![\\p{L}\\p{N}])`,
+        "giu",
+      );
+      result = result.replace(rx, " ");
+    }
+    return result;
+  }
+
+  public static isEnglishLanguageTag(lang: string): boolean {
+    const l = String(lang || "").trim().toLowerCase().replaceAll("_", "-");
+    return (
+      l === "en" ||
+      l === "eng" ||
+      l === "english" ||
+      l === "multi" ||
+      l.startsWith("en-") ||
+      l.startsWith("eng-")
+    );
+  }
+
   public static parseTitle(
     title: string,
     knownTitles?: (string | null | undefined)[],
@@ -587,6 +663,8 @@ export class ReleaseFilter {
   ): ParsedReleaseTitle {
     const titleClean = title.trim();
     const lower = titleClean.toLowerCase();
+    const metaText = this.stripKnownTitlesForLanguageCheck(titleClean, knownTitles);
+    const metaLower = metaText.toLowerCase();
 
     let group = "";
     const groupMatch = titleClean.match(/^\s*\[([^\]]+)\]/);
@@ -597,78 +675,102 @@ export class ReleaseFilter {
     }
     const groupLower = group.toLowerCase();
 
-    let isDualAudio = Array.from(this.DUAL_AUDIO_TAGS).some((tag) =>
-      lower.includes(tag),
-    );
-    let isEnglishDub =
-      isDualAudio ||
-      Array.from(this.ENGLISH_DUB_TAGS).some((tag) => lower.includes(tag));
-    if (/\b(?:eng(?:lish)?\s*dub|dubbed)\b/.test(lower)) {
-      isEnglishDub = true;
-    }
+    const hasExplicitTitleEngSub = this.EXPLICIT_ENGLISH_SUB_TAG_PATTERN.test(metaText);
+    const hasExplicitTitleEngAudio =
+      this.EXPLICIT_ENGLISH_AUDIO_TAG_PATTERN.test(metaText) ||
+      Array.from(this.ENGLISH_DUB_TAGS).some((tag) => metaLower.includes(tag));
 
-    let isForeign = false;
-    for (const tag of this.NON_ENGLISH_TAGS) {
-      const rx = new RegExp(`\\b${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
-      if (rx.test(lower)) {
-        if (!lower.includes("multi") && !lower.includes("eng") && !lower.includes("dual")) {
-          isForeign = true;
-          break;
-        }
-      }
-    }
+    let hasExplicitForeignTag =
+      this.FOREIGN_TOKEN_PATTERN.test(metaText) ||
+      this.FOREIGN_PHRASE_PATTERN.test(metaText) ||
+      this.FOREIGN_BRACKETED_CODE_PATTERN.test(metaText);
 
-    const tagMatch = titleClean.match(/\{Tags:[^}]*S=([a-zA-Z,]+)[^}]*\}/i);
+    const tagMatch = titleClean.match(/\{Tags:[^}]*S=([a-zA-Z0-9,_-]+)[^}]*\}/i);
+    let hasNonEnglishSemicolonTag = false;
     if (tagMatch) {
-      const subLangs = tagMatch[1].toLowerCase().split(",");
-      const hasEnglishSub = subLangs.some((l) => l === "en" || l === "eng" || l === "multi");
-      if (!hasEnglishSub && !lower.includes("multi") && !lower.includes("eng") && !lower.includes("dual")) {
-        isForeign = true;
+      const subLangs = tagMatch[1].toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+      const hasEnglishSub = subLangs.some((l) => this.isEnglishLanguageTag(l));
+      if (!hasEnglishSub) {
+        hasExplicitForeignTag = true;
+        hasNonEnglishSemicolonTag = true;
       }
     }
 
-    if (!isForeign && /\b(?:dub|simuldub|eng(?:lish)?[\s._-]*dub|dubbed)\b/i.test(lower)) {
+    const foreignBlocksBareDub = hasExplicitForeignTag && !hasExplicitTitleEngAudio;
+
+    let isDualAudio =
+      !foreignBlocksBareDub &&
+      Array.from(this.DUAL_AUDIO_TAGS).some((tag) => metaLower.includes(tag));
+    let isEnglishDub =
+      isDualAudio || hasExplicitTitleEngAudio;
+    if (!foreignBlocksBareDub && /\b(?:dub|simuldub|eng(?:lish)?[\s._-]*dub|dubbed)\b/i.test(metaLower)) {
       isEnglishDub = true;
     }
 
     // Use explicit audio/subtitle language arrays from Tsukihime when available
+    let hasEnAudioFromProvider = false;
+    let hasForeignOnlyAudio = false;
     if (Array.isArray(item?.audiolangs) && item.audiolangs.length > 0) {
-      const audioLangs = item.audiolangs.map((l) => String(l).toLowerCase().trim());
-      const hasOriginalAudio = audioLangs.some(
-        lang => /^(?:ja|jp|jpn|japanese|zh|zho|chi|cmn|chinese|ko|kor|korean)(?:[-_]|$)/.test(lang),
+      const audioLangs = item.audiolangs
+        .map((l) => String(l).toLowerCase().trim().replaceAll("_", "-"))
+        .filter(Boolean);
+      const hasOriginalAudio = audioLangs.some((lang) =>
+        /^(?:ja|jp|jpn|japanese|zh|zho|chi|cmn|chinese|ko|kor|korean)(?:-|$)/.test(lang),
       );
-      const hasEnAudio = audioLangs.some(
-        (l) => l === "en" || l === "eng" || l.startsWith("en-") || l.startsWith("eng"),
+      const hasEnAudio = audioLangs.some((l) =>
+        l === "en" || l === "eng" || l === "english" || l.startsWith("en-") || l.startsWith("eng-"),
       );
+      hasEnAudioFromProvider = hasEnAudio;
       if (hasOriginalAudio && hasEnAudio) {
         isDualAudio = true;
         isEnglishDub = true;
-        isForeign = false;
       } else if (hasEnAudio && !hasOriginalAudio) {
         isDualAudio = false;
         isEnglishDub = true;
-        isForeign = false;
       } else if (hasOriginalAudio && !hasEnAudio) {
         isDualAudio = false;
         isEnglishDub = false;
       } else {
         isDualAudio = false;
         isEnglishDub = false;
-        isForeign = true;
+        hasForeignOnlyAudio = true;
       }
     }
+
     const hasExplicitSubLangs = Array.isArray(item?.sublangs);
     const explicitSubLangs = hasExplicitSubLangs
-      ? item!.sublangs!.map((l) => String(l).toLowerCase().trim()).filter(Boolean)
+      ? item!.sublangs!.map((l) => String(l).toLowerCase().trim().replaceAll("_", "-")).filter(Boolean)
       : [];
-    const hasExplicitEnSub = explicitSubLangs.some(
-      (l) => l === "en" || l === "eng" || l === "multi" || l.startsWith("en-") || l.startsWith("eng"),
-    );
-    if (explicitSubLangs.length > 0) {
-      if (!hasExplicitEnSub && !isEnglishDub && !isDualAudio) {
-        isForeign = true;
-      }
-    }
+    const hasExplicitEnSub = explicitSubLangs.some((l) => this.isEnglishLanguageTag(l));
+
+    const hasRawOrNoSubsTag = /\b(?:raw|no[ ._-]*subs?(?:titles?)?|unsubbed)\b/i.test(metaLower);
+    const foreignTitleWithoutEnglishSubs =
+      !hasExplicitEnSub &&
+      (hasNonEnglishSemicolonTag || (hasExplicitForeignTag && !hasExplicitTitleEngSub));
+
+    const lacksSubtitles =
+      hasRawOrNoSubsTag ||
+      (hasExplicitSubLangs && (explicitSubLangs.length === 0 || !hasExplicitEnSub)) ||
+      foreignTitleWithoutEnglishSubs;
+
+    const isForeign =
+      hasForeignOnlyAudio ||
+      (explicitSubLangs.length > 0 && !hasExplicitEnSub && !isEnglishDub && !isDualAudio) ||
+      (foreignTitleWithoutEnglishSubs && !hasEnAudioFromProvider && !hasExplicitTitleEngAudio);
+
+    const hasForeignBranding =
+      this.PRIMARY_FOREIGN_BRAND_PATTERN.test(metaText) ||
+      groupLower === "tsundere-raws" ||
+      groupLower === "vf/vostfr";
+
+    const hasConfirmedEnglishSub =
+      !lacksSubtitles &&
+      (hasExplicitEnSub ||
+        hasExplicitTitleEngSub ||
+        (!hasExplicitForeignTag &&
+          (this.MULTI_SUB_TAG_PATTERN.test(metaText) ||
+            this.TRUSTED_GROUPS_TIER_1.has(groupLower) ||
+            this.TRUSTED_GROUPS_TIER_2.has(groupLower))));
 
     const isCam = /\b(?:telesync|camrip|hdcam|ts-rip|tele-sync|cam(?:\s*v\d+)?)\b/.test(lower);
     const isBluray = /\b(?:bluray|bdrip|bd\s*1080p|bdremux|remux|bd)\b/.test(lower);
@@ -822,9 +924,10 @@ export class ReleaseFilter {
       isSeasonBatch,
       isDualAudio,
       isEnglishDub,
-      lacksSubtitles: /\b(?:raw|no[ ._-]*subs?(?:titles?)?|unsubbed)\b/i.test(lower)
-        || (hasExplicitSubLangs && (explicitSubLangs.length === 0 || !hasExplicitEnSub)),
+      lacksSubtitles,
       isForeign,
+      hasConfirmedEnglishSub,
+      hasForeignBranding,
       isCam,
       isBluray,
       isWeb,
@@ -881,13 +984,13 @@ export class ReleaseFilter {
     if (isAll && !parsed.isDualAudio) return false;
 
     if (parsed.isEnglishDub && !parsed.isDualAudio) return false;
-    if (parsed.isForeign && !parsed.isDualAudio) return false;
+    if (parsed.lacksSubtitles || parsed.isForeign || parsed.hasForeignBranding) return false;
 
     if (isSeadex && seeders >= 1) return true;
     if (isTier1 && parsed.is1080p && seeders >= 5) return true;
     if (isTier2 && parsed.is1080p && seeders >= 8) return true;
     if (parsed.isDualAudio && parsed.is1080p && seeders >= 3) return true;
-    if (parsed.is1080p && seeders >= 12) return true;
+    if (parsed.is1080p && parsed.hasConfirmedEnglishSub && seeders >= 12) return true;
     return false;
   }
 
@@ -912,11 +1015,12 @@ export class ReleaseFilter {
       if (parsed.isForeign && !parsed.isEnglishDub && !parsed.isDualAudio) return false;
       if (!parsed.isEnglishDub && !parsed.isDualAudio && !parsed.groupLower.includes("dub")) return false;
     } else if (lang === "sub") {
-      if (parsed.lacksSubtitles || (parsed.isForeign && !parsed.isDualAudio)) return false;
+      if (parsed.lacksSubtitles || parsed.isForeign) return false;
       if (parsed.isEnglishDub && !parsed.isDualAudio) return false;
     } else {
-      // lang === "all"
-      if (parsed.isForeign && !parsed.isEnglishDub && !parsed.isDualAudio) return false;
+      // lang === "all": require English subtitles on sub/dual-audio releases; allow pure English dub only as fallback
+      if (parsed.isForeign && (!parsed.isEnglishDub || parsed.isDualAudio)) return false;
+      if (parsed.lacksSubtitles && (!parsed.isEnglishDub || parsed.isDualAudio)) return false;
     }
 
     if (String(targetEp).toLowerCase() === "all") {
@@ -1018,6 +1122,14 @@ export class ReleaseFilter {
     if (parsed.isCam) score -= 50;
 
     const langLower = String(langType).toLowerCase();
+    if (langLower !== "dub") {
+      const hasExplicitEnSubMeta =
+        Array.isArray(item.sublangs) &&
+        item.sublangs.some((l) => this.isEnglishLanguageTag(String(l)));
+      if (hasExplicitEnSubMeta) score += 25;
+      else if (parsed.hasConfirmedEnglishSub) score += 10;
+      if (parsed.hasForeignBranding) score -= 120;
+    }
     if (parsed.isDualAudio) {
       score += 40;
       if (langLower === "all") score += 35;
@@ -1194,8 +1306,33 @@ export class ReleaseFilter {
       (totalExpectedEps && totalExpectedEps > 0 && target > totalExpectedEps))) return [];
 
     const blocked = new Set(torrentList.filter(item => this.hasWatermarkedSource(item.title)).map(item => this.torrentKey(item)));
-    const eligibleTorrents = torrentList.filter(item =>
-      !blocked.has(this.torrentKey(item)) && this.matchesCandidateTitle(item, knownTitles));
+    // Cross-provider consistency: if one copy of a torrent hash has explicit Tsukihime sublangs lacking English,
+    // prevent an unlabelled duplicate copy of the same hash from sneaking into "sub" or "all" results.
+    const langLowerForFilter = String(langType).toLowerCase();
+    const blockedNoEnglishSub = new Set<string>();
+    if (langLowerForFilter !== "dub") {
+      const hashHasEnSub = new Set<string>();
+      const hashExplicitlyLacksEnSub = new Set<string>();
+      for (const item of torrentList) {
+        if (!Array.isArray(item.sublangs)) continue;
+        const key = this.torrentKey(item);
+        const hasEn = item.sublangs.some((l) => this.isEnglishLanguageTag(String(l)));
+        if (hasEn) hashHasEnSub.add(key);
+        else hashExplicitlyLacksEnSub.add(key);
+      }
+      for (const key of hashExplicitlyLacksEnSub) {
+        if (!hashHasEnSub.has(key)) blockedNoEnglishSub.add(key);
+      }
+    }
+    const eligibleTorrents = torrentList.filter(item => {
+      const key = this.torrentKey(item);
+      if (blocked.has(key)) return false;
+      if (blockedNoEnglishSub.has(key)) {
+        const p = this.parseTitle(item.title || "", knownTitles, item);
+        if (langLowerForFilter === "sub" || !p.isEnglishDub || p.isDualAudio) return false;
+      }
+      return this.matchesCandidateTitle(item, knownTitles);
+    });
     const useStrictOffset = isSingleEpTarget && episodeOffset > 0 && strictEpisodeOffset;
     const candidatesToTry: (number | string)[] = useStrictOffset ? [target + episodeOffset] : [targetEp];
     const absoluteMatches = new Set<number>();
@@ -1313,6 +1450,7 @@ export class ReleaseFilter {
         isEnglishDub: boolean;
         isSolo: boolean;
         isSeadex: boolean;
+        hasForeignBranding: boolean;
         qualities: Partial<Record<VideoResolutionQuality, ReleaseQualityEntry>>;
       }
     >();
@@ -1340,11 +1478,13 @@ export class ReleaseFilter {
           isEnglishDub: parsed.isEnglishDub,
           isSolo,
           isSeadex: Boolean(item.is_seadex),
+          hasForeignBranding: Boolean(parsed.hasForeignBranding),
           qualities: {},
         };
         bundleMap.set(bundleKey, b);
-      } else if (item.is_seadex) {
-        b.isSeadex = true;
+      } else {
+        if (item.is_seadex) b.isSeadex = true;
+        if (parsed.hasForeignBranding) b.hasForeignBranding = true;
       }
 
       const existingQ = b.qualities[quality];
@@ -1406,7 +1546,9 @@ export class ReleaseFilter {
           : isAllLang && b.isEnglishDub && !b.isDualAudio
             ? -2500
             : 0;
-      const bundleScore = soloBonus + tierBonus + dualAudioPreferenceBonus + primaryEntry.score;
+      const foreignBrandPenalty =
+        langLowerForFilter !== "dub" && b.hasForeignBranding ? -3500 : 0;
+      const bundleScore = soloBonus + tierBonus + dualAudioPreferenceBonus + foreignBrandPenalty + primaryEntry.score;
 
       bundles.push({
         group: b.group,
