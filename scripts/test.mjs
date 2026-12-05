@@ -13,6 +13,7 @@ try {
     "src/backend/engine/animetosho.client.test.ts",
     "src/backend/engine/discovery-titles.test.ts",
     "src/backend/engine/episode-offset.test.ts",
+    "src/backend/engine/episode-offset-sbr.test.ts",
     "src/backend/engine/release-filter.test.ts",
     "src/backend/engine/sub-language.test.ts",
     "src/backend/engine/torrent-file-selection.test.ts",

@@ -1565,10 +1565,28 @@ export class PipelineEngineService {
       const prequelOffsetContext: PrequelOffsetContext = !captionsOnly && !manualTorrentId && !(animeRule && animeRule.episodeOffset > 0)
         ? await loadPrequelOffsetContext({ animeId: job.animeId, anilistId: job.anilistId })
         : { candidateOffsets: [], prequelStartDates: [], localEpisodes: [] };
+      if (prequelOffsetContext.candidateOffsets.length > 0) {
+        log.info(
+          "PipelineEngine",
+          `[Job #${job.id}] Prequel offset context (${prequelOffsetContext.source ?? "unknown"}): candidate offsets [${prequelOffsetContext.candidateOffsets.join(", ")}], ` +
+            `${prequelOffsetContext.localEpisodes.length} scheduled episodes, entry episodes ${prequelOffsetContext.localEpisodeCount ?? "?"}` +
+            (prequelOffsetContext.mergedPrequelOffset ? `, prequels sharing its MAL ID cover ${prequelOffsetContext.mergedPrequelOffset} episode(s)` : ""),
+        );
+      }
+      // The torrent index may list merged prequels as one show (Steel Ball Run: 12 episodes on Tsukihime,
+      // 11 on AniList), so prefer the AniList entry's own count over the index's total.
+      const contextEpisodeCount = prequelOffsetContext.localEpisodeCount;
+      if (!totalExpectedEps && contextEpisodeCount && contextEpisodeCount >= job.episodeNumber) {
+        totalExpectedEps = contextEpisodeCount;
+      }
 
       let resolvedEpisodeOffset = animeRule?.episodeOffset && animeRule.episodeOffset > 0 ? animeRule.episodeOffset : 0;
       let strictEpisodeOffset = resolvedEpisodeOffset > 0;
       let episodeOffsetReason = resolvedEpisodeOffset > 0 ? "anime_rule" : "default_zero";
+      let schemeOffsets: Record<string, number> | undefined;
+      let excludedSchemes: string[] | undefined;
+      let providerTotalEpisodes: number | null = null;
+      let lastOffsetDecision = "";
 
       const torrentByKey = new Map<string, AnimeToshoItem>();
       const allTorrents: AnimeToshoItem[] = [];
@@ -1619,21 +1637,27 @@ export class PipelineEngineService {
             targetEp: job.episodeNumber,
             totalExpectedEps,
             context: prequelOffsetContext,
+            providerTotalEpisodes,
           });
-          if (detected.offset > 0) {
-            if (resolvedEpisodeOffset !== detected.offset || strictEpisodeOffset !== detected.strict) {
-              log.info(
-                "PipelineEngine",
-                `[Job #${job.id}] Verified cumulative episode offset +${detected.offset} (${detected.reason}, strict=${detected.strict}: Ep ${job.episodeNumber} -> Torrent Ep ${job.episodeNumber + detected.offset})`,
-              );
-            }
-            resolvedEpisodeOffset = detected.offset;
-            strictEpisodeOffset = detected.strict;
-            episodeOffsetReason = detected.reason;
-          } else {
-            resolvedEpisodeOffset = 0;
-            strictEpisodeOffset = false;
-            episodeOffsetReason = detected.reason;
+          resolvedEpisodeOffset = detected.offset;
+          strictEpisodeOffset = detected.offset > 0 && detected.strict;
+          episodeOffsetReason = detected.reason;
+          schemeOffsets = detected.schemeOffsets;
+          excludedSchemes = detected.excludedSchemes;
+          const schemeSummary = [
+            ...Object.entries(schemeOffsets ?? {}).map(([key, off]) => `${key}=+${off}`),
+            ...(excludedSchemes ?? []).map(key => `${key}=skipped`),
+          ].join(", ");
+          const decision = `${resolvedEpisodeOffset}|${strictEpisodeOffset}|${episodeOffsetReason}|${schemeSummary}`;
+          if (decision !== lastOffsetDecision) {
+            lastOffsetDecision = decision;
+            log.info(
+              "PipelineEngine",
+              resolvedEpisodeOffset > 0
+                ? `[Job #${job.id}] Verified cumulative episode offset +${resolvedEpisodeOffset} (${episodeOffsetReason}, strict=${strictEpisodeOffset}: Ep ${job.episodeNumber} -> Torrent Ep ${job.episodeNumber + resolvedEpisodeOffset})` +
+                  (schemeSummary ? `; per-scheme offsets: ${schemeSummary}` : "")
+                : `[Job #${job.id}] No episode offset applied (${episodeOffsetReason})` + (schemeSummary ? `; per-scheme offsets: ${schemeSummary}` : ""),
+            );
           }
         }
         let bundles = ReleaseFilter.selectTopCandidateBundles(
@@ -1645,6 +1669,8 @@ export class PipelineEngineService {
             totalExpectedEps,
             episodeOffset: resolvedEpisodeOffset,
             strictEpisodeOffset,
+            schemeOffsets,
+            excludedSchemes,
             maxBundles: 10,
           },
         );
@@ -1658,6 +1684,8 @@ export class PipelineEngineService {
               totalExpectedEps,
               episodeOffset: resolvedEpisodeOffset,
               strictEpisodeOffset,
+              schemeOffsets,
+              excludedSchemes,
               maxBundles: 10,
             },
           );
@@ -1822,6 +1850,9 @@ export class PipelineEngineService {
             },
           );
           if (tsukiAnime && (effectiveKnownTitles.length > 0 || !job.anilistId || Number(tsukiAnime.anilist) === job.anilistId || Boolean(animeRule?.sourceTsukihimeId))) {
+            if (typeof tsukiAnime.total_episodes === "number" && tsukiAnime.total_episodes > 0) {
+              providerTotalEpisodes = tsukiAnime.total_episodes;
+            }
             if (!totalExpectedEps && tsukiAnime.total_episodes && tsukiAnime.total_episodes >= job.episodeNumber) {
               totalExpectedEps = tsukiAnime.total_episodes;
             }

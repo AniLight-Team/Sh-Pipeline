@@ -28,6 +28,28 @@ interface AniListMedia {
   status?: string;
 }
 
+export interface AniListFuzzyDate {
+  year?: number | null;
+  month?: number | null;
+  day?: number | null;
+}
+
+export interface AniListOffsetRelationNode {
+  id: number;
+  idMal?: number | null;
+  type?: string | null;
+  format?: string | null;
+  status?: string | null;
+  episodes?: number | null;
+  startDate?: AniListFuzzyDate | null;
+}
+
+export interface AniListOffsetMedia extends AniListOffsetRelationNode {
+  streamingEpisodes?: { title?: string | null }[] | null;
+  relations?: { edges?: { relationType?: string | null; node?: AniListOffsetRelationNode | null }[] | null } | null;
+  airingSchedule: { episode?: number | null; airingAt?: number | null }[];
+}
+
 function animapIds(sources: unknown, host: string): Set<number> {
   const ids = new Set<number>();
   if (!Array.isArray(sources)) return ids;
@@ -356,6 +378,62 @@ export class AnimeMetadataResolver {
         status: data.status || undefined,
       };
     });
+  }
+
+  /**
+   * Fetches what episode-offset detection needs for one AniList entry: its MAL ID, episode count,
+   * PREQUEL/SEQUEL relations, recent airing schedule, and streaming episode titles.
+   * Returns null when AniList has no such anime; throws when AniList cannot be reached.
+   */
+  public static async fetchAniListOffsetMedia(anilistId: number): Promise<AniListOffsetMedia | null> {
+    return requestQueue.add(async () => {
+      const query = `
+        query ($id: Int) {
+          Media(id: $id, type: ANIME) {
+            id
+            idMal
+            format
+            status
+            episodes
+            startDate { year month day }
+            streamingEpisodes { title }
+            relations {
+              edges {
+                relationType
+                node { id idMal type format status episodes startDate { year month day } }
+              }
+            }
+          }
+          Page(perPage: 50) {
+            airingSchedules(mediaId: $id, sort: EPISODE_DESC) { episode airingAt }
+          }
+        }
+      `;
+      const res = await gotScraping({
+        url: "https://graphql.anilist.co",
+        method: "POST",
+        json: { query, variables: { id: anilistId } },
+        responseType: "json",
+        timeout: { request: 10_000 },
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "User-Agent": "AniLight/2.0",
+        },
+        throwHttpErrors: false,
+      });
+      const body = res.body as {
+        data?: { Media?: Omit<AniListOffsetMedia, "airingSchedule"> | null; Page?: { airingSchedules?: AniListOffsetMedia["airingSchedule"] } };
+        errors?: { status?: number; message?: string }[];
+      } | undefined;
+      if (res.statusCode === 404 || body?.errors?.some(error => error?.status === 404)) return null;
+      if (res.statusCode !== 200 || !body?.data) {
+        throw new Error(`AniList returned HTTP ${res.statusCode} for anime #${anilistId}`);
+      }
+      const media = body.data.Media;
+      if (!media || media.id !== anilistId) return null;
+      return { ...media, airingSchedule: Array.isArray(body.data.Page?.airingSchedules) ? body.data.Page.airingSchedules : [] };
+    }) as Promise<AniListOffsetMedia | null>;
   }
 
   private static async fetchAniListMedia(anilistId: number): Promise<AniListMedia | null> {

@@ -1228,6 +1228,21 @@ export class ReleaseFilter {
     }
   }
 
+  private static readonly SEASON_EPISODE_LABEL = /\bS(?:eason\s*)?0?\d{1,2}[\s._-]*E(?:p(?:isode)?\s*)?0*\d{1,4}(?:v\d+)?\b/i;
+
+  /**
+   * Identifies the numbering scheme a single-episode release follows, for per-scheme offset detection.
+   * - "sxe:<season>": an SxxEyy label. These come from shared catalogues (TVDB/TMDB/Netflix), so "S06E12"
+   *   means the same episode whichever group uploads it.
+   * - "grp:<group>:s<season|->": bare episode numbers, which each group picks for itself.
+   * Batches and releases with an explicit per-part alias ("Part 2 - 07") have no scheme.
+   */
+  public static numberingSchemeKey(title: string, parsed: ParsedReleaseTitle): string | null {
+    if (parsed.isBatch || parsed.singleEp === null || parsed.relativeEpisode !== undefined) return null;
+    if (parsed.seasonNum !== null && this.SEASON_EPISODE_LABEL.test(title)) return `sxe:${parsed.seasonNum}`;
+    return `grp:${parsed.groupLower || "-"}:s${parsed.seasonNum ?? "-"}`;
+  }
+
   public static inferCumulativeOffsets(
     torrentList: AnimeToshoItem[],
     targetEpNum: number,
@@ -1287,6 +1302,10 @@ export class ReleaseFilter {
       totalExpectedEps?: number | null;
       episodeOffset?: number;
       strictEpisodeOffset?: boolean;
+      /** Per-scheme verified offsets from detectVerifiedEpisodeOffset (keys from numberingSchemeKey). */
+      schemeOffsets?: Record<string, number>;
+      /** Numbering schemes detectVerifiedEpisodeOffset found ambiguous; their releases are skipped. */
+      excludedSchemes?: string[];
       maxBundles?: number;
       minSeeders?: number;
     } = {},
@@ -1296,6 +1315,8 @@ export class ReleaseFilter {
       totalExpectedEps,
       episodeOffset = 0,
       strictEpisodeOffset = false,
+      schemeOffsets,
+      excludedSchemes,
       maxBundles = 5,
       minSeeders = DEFAULT_MIN_SEEDERS,
     } = options;
@@ -1337,6 +1358,32 @@ export class ReleaseFilter {
     const candidatesToTry: (number | string)[] = useStrictOffset ? [target + episodeOffset] : [targetEp];
     const absoluteMatches = new Set<number>();
 
+    // Releases whose numbering scheme has a verified offset only match target + that offset. Unverified
+    // SxxEyy labels for another season than a verified label are a numbering we cannot place, so skip them.
+    const pinnedOffsets = isSingleEpTarget && schemeOffsets && Object.keys(schemeOffsets).length > 0
+      ? schemeOffsets
+      : undefined;
+    const excludedSchemeKeys = new Set(isSingleEpTarget ? excludedSchemes ?? [] : []);
+    const checkSchemes = Boolean(pinnedOffsets) || excludedSchemeKeys.size > 0;
+    const hasPinnedSeasonLabel = Object.keys(pinnedOffsets ?? {}).some(key => key.startsWith("sxe:"));
+    const schemeByItem = new Map<AnimeToshoItem, { pinned?: number; excluded: boolean }>();
+    const schemeFor = (item: AnimeToshoItem) => {
+      let scheme = schemeByItem.get(item);
+      if (!scheme) {
+        const key = this.numberingSchemeKey(item.title || "", this.parseTitle(item.title || "", knownTitles, item));
+        const value = key !== null ? pinnedOffsets?.[key] : undefined;
+        const pinned = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+        scheme = {
+          pinned,
+          excluded: pinned === undefined && key !== null &&
+            (excludedSchemeKeys.has(key) || (hasPinnedSeasonLabel && key.startsWith("sxe:"))),
+        };
+        schemeByItem.set(item, scheme);
+      }
+      return scheme;
+    };
+    let baseCandidates = new Set<number | string>(candidatesToTry);
+
     if (isSingleEpTarget) {
       for (const item of eligibleTorrents) {
         if ((item.seeders ?? 0) <= 0) continue;
@@ -1366,6 +1413,11 @@ export class ReleaseFilter {
           candidatesToTry.push(mappedEp);
         }
       }
+      baseCandidates = new Set(candidatesToTry);
+      for (const pinned of new Set(Object.values(pinnedOffsets ?? {}))) {
+        const mappedEp = target + pinned;
+        if (Number.isSafeInteger(mappedEp) && !candidatesToTry.some(ep => Number(ep) === mappedEp)) candidatesToTry.push(mappedEp);
+      }
     }
 
     const bestByItemKey = new Map<
@@ -1381,13 +1433,20 @@ export class ReleaseFilter {
     for (const candidateEp of candidatesToTry) {
       const isDirectMatch = !useStrictOffset && candidateEp === targetEp;
       for (const t of eligibleTorrents) {
+        const scheme = checkSchemes ? schemeFor(t) : undefined;
+        if (scheme?.pinned !== undefined) {
+          if (Number(candidateEp) !== target + scheme.pinned) continue;
+        } else if (scheme && (scheme.excluded || !baseCandidates.has(candidateEp))) {
+          continue;
+        }
+        const releaseOffset = scheme?.pinned ?? episodeOffset;
         let score = this.scoreTorrent(
           t,
           candidateEp,
           langType,
           knownTitles,
           totalExpectedEps,
-          episodeOffset > 0 ? episodeOffset : undefined,
+          releaseOffset > 0 ? releaseOffset : undefined,
         );
         if (score > 0) {
           if (isDirectMatch) {
@@ -1399,17 +1458,17 @@ export class ReleaseFilter {
             t,
             totalExpectedEps,
             knownTitles,
-            episodeOffset > 0 ? episodeOffset : undefined,
+            releaseOffset > 0 ? releaseOffset : undefined,
           );
           if (isSingleEpTarget) {
             if (relative !== undefined && relative !== target) continue;
             if (relative === target && parsed.singleEp !== target &&
-              (episodeOffset > 0 ? parsed.singleEp !== target + episodeOffset : absoluteMatches.size > 1)) continue;
+              (releaseOffset > 0 ? parsed.singleEp !== target + releaseOffset : absoluteMatches.size > 1)) continue;
           }
           // A scoped provider may omit the expected season/stage/part marker for a verified cumulative offset,
           // while an explicit S02+ season tag on a verified provider entry is allowed for subtitled sequel arcs.
           const verified = this.isVerifiedProviderItem(t);
-          const verifiedOffsetRelease = verified && episodeOffset > 0 && candidateEp === target + episodeOffset;
+          const verifiedOffsetRelease = verified && releaseOffset > 0 && Number(candidateEp) === target + releaseOffset;
           if (relative === undefined && knownTitles?.length && !this.matchesSeriesTitle(t.title, knownTitles, {
             allowUnmarkedSeason: verifiedOffsetRelease,
             allowVerifiedSeason: verified,
