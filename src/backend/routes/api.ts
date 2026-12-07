@@ -1,6 +1,6 @@
 import { FastifyInstance, FastifyPluginAsync } from "fastify";
 import { db, schema } from "../db/index.js";
-import { eq, desc, sql, and, inArray, asc, notInArray, isNull, or } from "drizzle-orm";
+import { eq, ne, desc, sql, and, inArray, asc, notInArray, isNull, or } from "drizzle-orm";
 import { PipelineEngineService } from "../engine/service.js";
 import { AnimeMetadataResolver } from "../engine/metadata-resolver.js";
 import { TsukihimeClient } from "../engine/tsukihime.client.js";
@@ -880,6 +880,8 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     await PipelineEngineService.ensureTables();
 
     if (action === "execute") {
+      let dispatched = 0;
+      let skippedEmpty = 0;
       for (const bId of batchIds) {
         await PipelineEngineService.reconcileStuckEncodingStates({
           liveKaggleCheck: true,
@@ -890,13 +892,24 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
         if (!batch || batch.status === "completed") continue;
         if (batch.status === "failed") {
+          const attachedUnfinished = await db
+            .select({ id: schema.pipelineJob.id })
+            .from(schema.pipelineJob)
+            .where(and(eq(schema.pipelineJob.batchId, bId), ne(schema.pipelineJob.status, "completed")));
+          if (attachedUnfinished.length === 0) {
+            skippedEmpty++;
+            continue;
+          }
+          const isVmRemux = PipelineEngineService.isBatchVmRemux(batch);
+          const hasConfiguredAccount = isVmRemux || Boolean(PipelineEngineService.findConfiguredKaggleAccount(batch.kaggleUsername));
           await db
             .update(schema.pipelineBatch)
             .set({
               status: "created",
               lastError: null,
-              datasetSlug: PipelineEngineService.isBatchVmRemux(batch) ? "vm-direct-remux" : null,
-              kernelSlug: PipelineEngineService.isBatchVmRemux(batch) ? "ffmpeg-copy-remux" : null,
+              kaggleUsername: hasConfiguredAccount ? batch.kaggleUsername : null,
+              datasetSlug: isVmRemux ? "vm-direct-remux" : null,
+              kernelSlug: isVmRemux ? "ffmpeg-copy-remux" : null,
               attempt: batch.attempt + 1,
               heartbeatAt: new Date(),
               updatedAt: new Date(),
@@ -904,11 +917,16 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             .where(eq(schema.pipelineBatch.id, bId));
         }
         await dispatchBatchExecution(bId);
+        dispatched++;
       }
       return {
         ok: true,
-        affected: batchIds.length,
-        message: `Synced live Kaggle state & dispatched execution for ${batchIds.length} selected batch(es).`,
+        affected: dispatched,
+        skippedEmpty,
+        message:
+          skippedEmpty > 0
+            ? `Dispatched ${dispatched} batch(es); skipped ${skippedEmpty} failed batch(es) with no attached jobs left (retry their failed jobs from the Jobs tab instead).`
+            : `Synced live Kaggle state & dispatched execution for ${dispatched} selected batch(es).`,
       };
     }
 
@@ -1050,13 +1068,25 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
 
     if (batch.status === "failed") {
+      const attachedUnfinished = await db
+        .select({ id: schema.pipelineJob.id })
+        .from(schema.pipelineJob)
+        .where(and(eq(schema.pipelineJob.batchId, batchId), ne(schema.pipelineJob.status, "completed")));
+      if (attachedUnfinished.length === 0) {
+        return reply.status(409).send({
+          error: `Batch #${batchId} has no attached unfinished jobs left (its jobs were detached when it failed). Retry those failed jobs from the Jobs tab to pack them into a new batch.`,
+        });
+      }
+      const isVmRemux = PipelineEngineService.isBatchVmRemux(batch);
+      const hasConfiguredAccount = isVmRemux || Boolean(PipelineEngineService.findConfiguredKaggleAccount(batch.kaggleUsername));
       await db
         .update(schema.pipelineBatch)
         .set({
           status: "created",
           lastError: null,
-          datasetSlug: PipelineEngineService.isBatchVmRemux(batch) ? "vm-direct-remux" : null,
-          kernelSlug: PipelineEngineService.isBatchVmRemux(batch) ? "ffmpeg-copy-remux" : null,
+          kaggleUsername: hasConfiguredAccount ? batch.kaggleUsername : null,
+          datasetSlug: isVmRemux ? "vm-direct-remux" : null,
+          kernelSlug: isVmRemux ? "ffmpeg-copy-remux" : null,
           attempt: batch.attempt + 1,
           heartbeatAt: new Date(),
           updatedAt: new Date(),

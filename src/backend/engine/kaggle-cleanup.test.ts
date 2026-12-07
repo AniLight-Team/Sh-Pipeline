@@ -352,3 +352,66 @@ test("inspectStagedFilesOnDisk protects hyphenated subs_<uuid> dirs, active disc
     fs.rmSync(discoveringJobFile, { force: true });
   }
 });
+
+test("findConfiguredKaggleAccount never falls back to another user and cleanupBatchKaggleResourcesByRecord skips retired accounts", async () => {
+  const prevAccounts = process.env.KAGGLE_ACCOUNTS;
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  try {
+    process.env.KAGGLE_ACCOUNTS = JSON.stringify([
+      { username: "new_user_1", key: "KGAT_new_token_1" },
+      { username: "new_user_2", key: "KGAT_new_token_2" },
+    ]);
+
+    assert.equal(PipelineEngineService.findConfiguredKaggleAccount("retired_old_user"), null);
+    assert.equal(PipelineEngineService.findConfiguredKaggleAccount("new_user_2")?.username, "new_user_2");
+
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    await PipelineEngineService.cleanupBatchKaggleResourcesByRecord({
+      id: 641,
+      pipelineType: "kaggle_gpu",
+      kaggleUsername: "retired_old_user",
+      datasetSlug: "kira-batch-641-187e9f66",
+      kernelSlug: "enc-batch-641-eb772aff",
+    });
+
+    assert.equal(fetchCalls, 0, "must not send Kaggle cleanup calls to a different user after account rotation");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevAccounts === undefined) {
+      delete process.env.KAGGLE_ACCOUNTS;
+    } else {
+      process.env.KAGGLE_ACCOUNTS = prevAccounts;
+    }
+  }
+});
+
+test("queued-stall cooldown prefers healthy accounts and clears on recovery", async () => {
+  const prevAccounts = process.env.KAGGLE_ACCOUNTS;
+  try {
+    process.env.KAGGLE_ACCOUNTS = JSON.stringify([
+      { username: "stalled_acc", key: "KGAT_stalled" },
+      { username: "healthy_acc", key: "KGAT_healthy" },
+    ]);
+
+    PipelineEngineService.markKaggleAccountQueueStalled("stalled_acc");
+    const picked = await (PipelineEngineService as any).selectLeastLoadedKaggleAccount();
+    assert.equal(picked.username, "healthy_acc");
+
+    PipelineEngineService.clearKaggleAccountQueueStall("stalled_acc");
+    const afterClear = await (PipelineEngineService as any).selectLeastLoadedKaggleAccount();
+    assert.equal(afterClear.username, "stalled_acc");
+  } finally {
+    PipelineEngineService.clearKaggleAccountQueueStall("stalled_acc");
+    if (prevAccounts === undefined) {
+      delete process.env.KAGGLE_ACCOUNTS;
+    } else {
+      process.env.KAGGLE_ACCOUNTS = prevAccounts;
+    }
+  }
+});

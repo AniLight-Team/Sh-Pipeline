@@ -7,6 +7,7 @@ import {
   getMaxConcurrentBatches,
   KIRA_VM_MAX_CONCURRENT_BATCHES,
   KIRA_DISCOVERY_CONCURRENCY,
+  KAGGLE_MAX_QUEUED_MINUTES,
 } from "../../config.js";
 import { log } from "../../utils/logger.js";
 import { discoveryEvent, queuedDiscoveryCondition } from "../../engine/job-scheduling.js";
@@ -84,7 +85,11 @@ export const batchExecuteFn = inngest.createFunction(
 
       // Phase 4: Durable non-blocking polling loop (paced at 75s intervals to avoid Kaggle 429 rate limits)
       let kernelCompleted = false;
+      let hasEnteredRunning = false;
+      let consecutiveQueuedPolls = 0;
+      const pollIntervalSec = 75;
       const maxPolls = 260; // 260 * 75s = ~5.4 hours max kernel runtime
+      const maxQueuedPolls = Math.max(4, Math.ceil((KAGGLE_MAX_QUEUED_MINUTES * 60) / pollIntervalSec));
 
       for (let pollIdx = 1; pollIdx <= maxPolls; pollIdx++) {
         await step.sleep(`wait-kernel-poll-${pollIdx}`, "75s");
@@ -100,10 +105,31 @@ export const batchExecuteFn = inngest.createFunction(
 
         if (progress.state === "failed") {
           const errMsg = progress.errorDetail || `Kaggle kernel failed with status: ${progress.rawStatus}`;
+          const preserveAttempts = progress.rawStatus === "account_rotated";
           await step.run(`cleanup-failed-batch-${pollIdx}`, async () => {
-            await PipelineEngineService.handleBatchFailure(batchId, errMsg);
+            await PipelineEngineService.handleBatchFailure(batchId, errMsg, {
+              preserveJobAttempts: preserveAttempts,
+            });
           });
           throw new NonRetriableError(errMsg);
+        }
+
+        if (progress.rawStatus === "queued" && !hasEnteredRunning) {
+          consecutiveQueuedPolls++;
+          if (consecutiveQueuedPolls >= maxQueuedPolls) {
+            const queuedMinutes = Math.round((consecutiveQueuedPolls * pollIntervalSec) / 60);
+            const stalledMsg = `Kaggle GPU kernel stuck in 'queued' on @${progress.kaggleUsername || "unknown"} for ${queuedMinutes}m (likely weekly GPU quota exhausted or Kaggle scheduler stall)`;
+            await step.run(`cleanup-queued-stall-batch-${pollIdx}`, async () => {
+              PipelineEngineService.markKaggleAccountQueueStalled(progress.kaggleUsername || null);
+              await PipelineEngineService.handleBatchFailure(batchId, stalledMsg, {
+                preserveJobAttempts: true,
+              });
+            });
+            throw new NonRetriableError(stalledMsg);
+          }
+        } else if (progress.rawStatus && progress.rawStatus !== "queued" && progress.rawStatus !== "polling_transient_err") {
+          hasEnteredRunning = true;
+          consecutiveQueuedPolls = 0;
         }
       }
 

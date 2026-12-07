@@ -118,7 +118,8 @@ async function runAutonomousReconciliationTick() {
   try {
     await PipelineEngineService.ensureTables();
 
-    // 0. Drain Pipeline 1 (continuous 2-at-a-time VM Direct-Remux queue — no batching)
+    // 0. Reconcile retired-account / stuck encoding batches & drain Pipeline 1 (2-at-a-time VM Direct-Remux queue)
+    await PipelineEngineService.reconcileStuckEncodingStates({ liveKaggleCheck: false }).catch(() => {});
     await PipelineEngineService.drainVmRemuxQueue().catch(() => {});
 
     // 1. Retry any pending callbacks to Main Backend (localhost:4000)

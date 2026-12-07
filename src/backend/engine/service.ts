@@ -36,6 +36,8 @@ import {
   KIRA_VM_BATCH_MAX_ITEMS,
   KIRA_VM_BATCH_SAFE_MAX_BYTES,
   KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+  KAGGLE_MAX_QUEUED_MINUTES,
+  KAGGLE_QUEUED_STALL_COOLDOWN_MS,
   MAX_JOB_ATTEMPTS,
   MAX_BATCH_ATTEMPTS,
   TorrentEntryNotFoundException,
@@ -137,6 +139,7 @@ export class PipelineEngineService {
   private static readonly activeVmRemuxJobIds = new Set<number>();
   private static readonly activeExecutingBatchIds = new Set<number>();
   private static readonly activeDiscoveringJobIds = new Set<number>();
+  private static readonly kaggleQueuedStallCooldownUntil = new Map<string, number>();
   private static readonly torrentFileTransfers = new Map<string, Promise<unknown>>();
   private static storedSourceDownload: { jobId: number; sizeBytes: number } | null = null;
   private static isDrainingVmRemux = false;
@@ -2994,7 +2997,12 @@ export class PipelineEngineService {
           ]),
         );
 
-      const activeGpuBatches = allActiveBatches.filter((b) => !this.isBatchVmRemux(b));
+      const configuredUsernames = new Set(kaggleAccounts.map((a) => a.username));
+      const activeGpuBatches = allActiveBatches.filter(
+        (b) =>
+          !this.isBatchVmRemux(b) &&
+          (!b.kaggleUsername || configuredUsernames.has(b.kaggleUsername)),
+      );
 
       if (activeGpuBatches.length >= maxConcurrentBatches) {
         log.info(
@@ -3011,15 +3019,34 @@ export class PipelineEngineService {
         }
       }
 
+      const nowMs = Date.now();
       const eligibleAccounts = kaggleAccounts
         .map((acc) => ({
           account: acc,
           activeCount: usageMap[acc.username] || 0,
+          cooldownUntil: this.kaggleQueuedStallCooldownUntil.get(acc.username) || 0,
         }))
         .filter((item) => item.activeCount < KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT)
-        .sort((a, b) => a.activeCount - b.activeCount);
+        .sort((a, b) => {
+          const aStalled = a.cooldownUntil > nowMs ? 1 : 0;
+          const bStalled = b.cooldownUntil > nowMs ? 1 : 0;
+          if (aStalled !== bStalled) return aStalled - bStalled;
+          if (aStalled === 1 && a.cooldownUntil !== b.cooldownUntil) {
+            return a.cooldownUntil - b.cooldownUntil;
+          }
+          return a.activeCount - b.activeCount;
+        });
 
       if (eligibleAccounts.length === 0) {
+        return { batchId: null, jobCount: 0, totalBytes: 0 };
+      }
+
+      if (!options.forceFlush && eligibleAccounts[0].cooldownUntil > nowMs) {
+        const waitMin = Math.ceil((eligibleAccounts[0].cooldownUntil - nowMs) / 60_000);
+        log.warn(
+          "PipelineEngine",
+          `[Pipeline 2: Kaggle GPU] All eligible Kaggle accounts are in queued-stall cooldown (${waitMin}m remaining). Keeping staged jobs safe until cooldown clears or new accounts are configured.`,
+        );
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
 
@@ -3691,6 +3718,27 @@ export class PipelineEngineService {
     return qualities;
   }
 
+  public static findConfiguredKaggleAccount(username: string | null | undefined): KaggleAccount | null {
+    if (!username) return null;
+    const { kaggleAccounts } = loadAccountsFromEnv();
+    return kaggleAccounts.find((a) => a.username === username) || null;
+  }
+
+  public static markKaggleAccountQueueStalled(username: string | null | undefined): void {
+    if (!username) return;
+    const until = Date.now() + KAGGLE_QUEUED_STALL_COOLDOWN_MS;
+    this.kaggleQueuedStallCooldownUntil.set(username, until);
+    log.warn(
+      "PipelineEngine",
+      `Marked Kaggle account @${username} in queued-stall cooldown for ${Math.round(KAGGLE_QUEUED_STALL_COOLDOWN_MS / 60_000)}m.`,
+    );
+  }
+
+  public static clearKaggleAccountQueueStall(username: string | null | undefined): void {
+    if (!username) return;
+    this.kaggleQueuedStallCooldownUntil.delete(username);
+  }
+
   private static resolveBatchKaggleAccount(batchKaggleUsername: string | null) {
     const { kaggleAccounts } = loadAccountsFromEnv();
     if (kaggleAccounts.length === 0) {
@@ -3702,11 +3750,17 @@ export class PipelineEngineService {
     return assigned || kaggleAccounts[0];
   }
 
-  private static async selectAlternateKaggleAccount(excludeUsername: string) {
+  private static async selectLeastLoadedKaggleAccount(excludeUsername?: string): Promise<KaggleAccount> {
     const { kaggleAccounts } = loadAccountsFromEnv();
-    const candidates = kaggleAccounts.filter((a) => a.username !== excludeUsername);
-    if (candidates.length === 0) return null;
+    if (kaggleAccounts.length === 0) {
+      throw new Error("No Kaggle accounts available in KAGGLE_ACCOUNTS / KAGGLE_USERNAME");
+    }
+    const filtered = excludeUsername
+      ? kaggleAccounts.filter((a) => a.username !== excludeUsername)
+      : [...kaggleAccounts];
+    const candidates = filtered.length > 0 ? filtered : [...kaggleAccounts];
 
+    const usageMap: Record<string, number> = {};
     try {
       const activeBatches = await db
         .select({ kaggleUsername: schema.pipelineBatch.kaggleUsername })
@@ -3719,21 +3773,28 @@ export class PipelineEngineService {
             "kernel_running",
           ]),
         );
-      const usageMap: Record<string, number> = {};
       for (const b of activeBatches) {
         if (b.kaggleUsername) {
           usageMap[b.kaggleUsername] = (usageMap[b.kaggleUsername] || 0) + 1;
         }
       }
-      candidates.sort(
-        (a, b) => (usageMap[a.username] || 0) - (usageMap[b.username] || 0),
-      );
-      if ((usageMap[candidates[0].username] || 0) < KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT) {
-        return candidates[0];
-      }
     } catch {}
 
+    const nowMs = Date.now();
+    candidates.sort((a, b) => {
+      const aStalled = (this.kaggleQueuedStallCooldownUntil.get(a.username) || 0) > nowMs ? 1 : 0;
+      const bStalled = (this.kaggleQueuedStallCooldownUntil.get(b.username) || 0) > nowMs ? 1 : 0;
+      if (aStalled !== bStalled) return aStalled - bStalled;
+      return (usageMap[a.username] || 0) - (usageMap[b.username] || 0);
+    });
     return candidates[0];
+  }
+
+  private static async selectAlternateKaggleAccount(excludeUsername: string) {
+    const { kaggleAccounts } = loadAccountsFromEnv();
+    const candidates = kaggleAccounts.filter((a) => a.username !== excludeUsername);
+    if (candidates.length === 0) return null;
+    return await this.selectLeastLoadedKaggleAccount(excludeUsername);
   }
 
   private static generateBatchDatasetSlug(batchId: number): string {
@@ -3788,7 +3849,16 @@ export class PipelineEngineService {
     if (this.isBatchVmRemux(batch)) return;
     if (!batch.datasetSlug && !batch.kernelSlug) return;
     try {
-      const account = this.resolveBatchKaggleAccount(batch.kaggleUsername || null);
+      const account = batch.kaggleUsername
+        ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+        : this.resolveBatchKaggleAccount(null);
+      if (!account) {
+        log.info(
+          "Kaggle:Cleanup",
+          `Skipping Kaggle cleanup for Batch #${batch.id}: account @${batch.kaggleUsername} is no longer configured in KAGGLE_ACCOUNTS.`,
+        );
+        return;
+      }
       const videoManager = new VideoEncodingManager();
       await this.cleanupKaggleBatchResources(
         videoManager,
@@ -3817,7 +3887,11 @@ export class PipelineEngineService {
         throw new Error(`Batch #${batchId} not found`);
       }
 
-      let account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
+      const assignedAccount = batch.kaggleUsername
+        ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+        : null;
+      const accountRetired = Boolean(batch.kaggleUsername && !assignedAccount);
+      let account = assignedAccount || (await this.selectLeastLoadedKaggleAccount());
 
       if (batch.status === "completed") {
         return {
@@ -3835,7 +3909,15 @@ export class PipelineEngineService {
 
       const videoManager = new VideoEncodingManager();
 
+      if (accountRetired) {
+        log.warn(
+          "PipelineEngine",
+          `Batch #${batchId}: Previous Kaggle account @${batch.kaggleUsername} is no longer in KAGGLE_ACCOUNTS; migrating to @${account.username} with fresh dataset & kernel slugs.`,
+        );
+      }
+
       if (
+        !accountRetired &&
         (batch.status === "waiting_dataset" || batch.status === "kernel_running") &&
         batch.datasetSlug
       ) {
@@ -3865,9 +3947,21 @@ export class PipelineEngineService {
 
       const { uploadItems } = await this.buildBatchItems(batchId, videoManager);
       if (uploadItems.length === 0) {
+        const batchJobs = await db
+          .select({ status: schema.pipelineJob.status })
+          .from(schema.pipelineJob)
+          .where(eq(schema.pipelineJob.batchId, batchId));
+        const hasCompletedJobs = batchJobs.some((j) => j.status === "completed");
         await db
           .update(schema.pipelineBatch)
-          .set({ status: "completed", completedAt: new Date(), updatedAt: new Date() })
+          .set({
+            status: hasCompletedJobs ? "completed" : "failed",
+            completedAt: hasCompletedJobs ? new Date() : null,
+            lastError: hasCompletedJobs
+              ? null
+              : "Batch has no attached unfinished jobs to encode (retry failed jobs directly to seal a new batch)",
+            updatedAt: new Date(),
+          })
           .where(eq(schema.pipelineBatch.id, batchId));
         return {
           skipped: true,
@@ -3879,8 +3973,8 @@ export class PipelineEngineService {
       }
 
       // If this batch previously created a dataset/kernel on Kaggle before failing or stalling, delete them first
-      // and ALWAYS mint fresh unique slugs so we never collide with a reserved or existing Kaggle title.
-      if (batch.datasetSlug || batch.kernelSlug) {
+      // (ONLY when the previous account is still configured!) and ALWAYS mint fresh unique slugs.
+      if (!accountRetired && (batch.datasetSlug || batch.kernelSlug)) {
         await this.cleanupKaggleBatchResources(
           videoManager,
           account,
@@ -4030,8 +4124,28 @@ export class PipelineEngineService {
         throw new Error(batch.lastError || `Batch #${batchId} is already marked failed`);
       }
 
-      const account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
-      const datasetSlug = batch.datasetSlug;
+      let currentBatch = batch;
+      let account = currentBatch.kaggleUsername
+        ? this.findConfiguredKaggleAccount(currentBatch.kaggleUsername)
+        : null;
+      if (currentBatch.kaggleUsername && !account) {
+        log.warn(
+          "PipelineEngine",
+          `Batch #${batchId} dataset wait: Kaggle account @${currentBatch.kaggleUsername} was removed from KAGGLE_ACCOUNTS; re-uploading dataset on an active account...`,
+        );
+        const migrated = await this.prepareAndUploadBatchDataset(batchId);
+        if (migrated.empty) return;
+        const refreshed = await db.query.pipelineBatch.findFirst({
+          where: eq(schema.pipelineBatch.id, batchId),
+        });
+        if (!refreshed) return;
+        currentBatch = refreshed;
+        account = this.findConfiguredKaggleAccount(currentBatch.kaggleUsername);
+      }
+      if (!account) {
+        account = this.resolveBatchKaggleAccount(currentBatch.kaggleUsername);
+      }
+      const datasetSlug = currentBatch.datasetSlug;
       if (!datasetSlug) {
         throw new Error(`Batch #${batchId} missing datasetSlug in waitBatchDatasetReady`);
       }
@@ -4069,13 +4183,26 @@ export class PipelineEngineService {
         throw new Error(batch.lastError || `Batch #${batchId} is already marked failed`);
       }
 
-      let account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
-      let activeDatasetSlug = batch.datasetSlug || "";
-      let activeKernelSlug = batch.kernelSlug || this.generateBatchKernelSlug(batchId);
+      const assignedAccount = batch.kaggleUsername
+        ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+        : null;
+      const accountRetired = Boolean(batch.kaggleUsername && !assignedAccount);
+      let account = assignedAccount || (await this.selectLeastLoadedKaggleAccount());
+      let activeDatasetSlug = accountRetired ? "" : batch.datasetSlug || "";
+      let activeKernelSlug = accountRetired
+        ? this.generateBatchKernelSlug(batchId)
+        : batch.kernelSlug || this.generateBatchKernelSlug(batchId);
 
       const videoManager = new VideoEncodingManager();
 
-      if (batch.status === "kernel_running" && batch.kernelSlug) {
+      if (accountRetired) {
+        log.warn(
+          "PipelineEngine",
+          `Batch #${batchId} push: Kaggle account @${batch.kaggleUsername} was removed from KAGGLE_ACCOUNTS; uploading fresh dataset & kernel on @${account.username}...`,
+        );
+      }
+
+      if (!accountRetired && batch.status === "kernel_running" && batch.kernelSlug) {
         const existingStatus = await videoManager.checkKernelStatusOnce(
           batch.kernelSlug,
           account.username,
@@ -4292,6 +4419,7 @@ export class PipelineEngineService {
   public static async checkBatchKernelProgress(batchId: number): Promise<{
     state: "running" | "completed" | "failed";
     rawStatus: string;
+    kaggleUsername?: string | null;
     errorDetail?: string;
   }> {
     await this.ensureTables();
@@ -4303,13 +4431,32 @@ export class PipelineEngineService {
       return { state: "failed", rawStatus: "batch_not_found", errorDetail: "Batch not found" };
     }
     if (batch.status === "completed") {
-      return { state: "completed", rawStatus: "completed" };
+      return { state: "completed", rawStatus: "completed", kaggleUsername: batch.kaggleUsername };
     }
 
-    const account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
+    const assignedAccount = batch.kaggleUsername
+      ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+      : null;
+    if (batch.kaggleUsername && !assignedAccount) {
+      const detail = `Kaggle account @${batch.kaggleUsername} was removed from KAGGLE_ACCOUNTS; re-staging batch jobs for active accounts`;
+      log.warn("PipelineEngine", `Batch #${batchId}: ${detail}`);
+      return {
+        state: "failed",
+        rawStatus: "account_rotated",
+        kaggleUsername: batch.kaggleUsername,
+        errorDetail: detail,
+      };
+    }
+
+    const account = assignedAccount || this.resolveBatchKaggleAccount(batch.kaggleUsername);
     const kernelSlug = batch.kernelSlug;
     if (!kernelSlug) {
-      return { state: "failed", rawStatus: "no_kernel_slug", errorDetail: "Missing kernelSlug" };
+      return {
+        state: "failed",
+        rawStatus: "no_kernel_slug",
+        kaggleUsername: account.username,
+        errorDetail: "Missing kernelSlug",
+      };
     }
 
     const videoManager = new VideoEncodingManager();
@@ -4336,7 +4483,8 @@ export class PipelineEngineService {
     );
 
     if (kStatus.state === "completed") {
-      return { state: "completed", rawStatus: kStatus.rawStatus };
+      this.clearKaggleAccountQueueStall(account.username);
+      return { state: "completed", rawStatus: kStatus.rawStatus, kaggleUsername: account.username };
     }
 
     if (kStatus.state === "failed" || kStatus.state === "not_found") {
@@ -4352,10 +4500,19 @@ export class PipelineEngineService {
       ]
         .filter(Boolean)
         .join(" — ");
-      return { state: "failed", rawStatus: kStatus.rawStatus, errorDetail: detail };
+      return {
+        state: "failed",
+        rawStatus: kStatus.rawStatus,
+        kaggleUsername: account.username,
+        errorDetail: detail,
+      };
     }
 
-    return { state: "running", rawStatus: kStatus.rawStatus };
+    if (kStatus.rawStatus && kStatus.rawStatus !== "queued" && kStatus.rawStatus !== "polling_transient_err") {
+      this.clearKaggleAccountQueueStall(account.username);
+    }
+
+    return { state: "running", rawStatus: kStatus.rawStatus, kaggleUsername: account.username };
   }
 
   public static async deliverCallbackPayload(payload: PipelineEpisodeResult): Promise<boolean> {
@@ -4390,7 +4547,15 @@ export class PipelineEngineService {
       return;
     }
 
-    const account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
+    const assignedAccount = batch.kaggleUsername
+      ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+      : null;
+    if (batch.kaggleUsername && !assignedAccount) {
+      const errMsg = `Kaggle account @${batch.kaggleUsername} was removed from KAGGLE_ACCOUNTS before output retrieval; re-staging batch jobs for active accounts`;
+      await this.handleBatchFailure(batchId, errMsg, { preserveJobAttempts: true });
+      throw new Error(errMsg);
+    }
+    const account = assignedAccount || this.resolveBatchKaggleAccount(batch.kaggleUsername);
     const datasetSlug = batch.datasetSlug || "";
     const kernelSlug = batch.kernelSlug || "";
 
@@ -4511,7 +4676,11 @@ export class PipelineEngineService {
     );
   }
 
-  public static async handleBatchFailure(batchId: number, errorMsg: string): Promise<void> {
+  public static async handleBatchFailure(
+    batchId: number,
+    errorMsg: string,
+    options: { preserveJobAttempts?: boolean } = {},
+  ): Promise<void> {
     await this.ensureTables();
 
     const batch = await db.query.pipelineBatch.findFirst({
@@ -4521,17 +4690,32 @@ export class PipelineEngineService {
 
     log.error("PipelineEngine", `Batch #${batchId} failed: ${errorMsg}`);
 
+    const configuredAccount = batch.kaggleUsername
+      ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
+      : null;
+    const isAccountRotation =
+      Boolean(batch.kaggleUsername && !configuredAccount) ||
+      errorMsg.includes("account_rotated") ||
+      errorMsg.includes("removed from KAGGLE_ACCOUNTS");
+    const preserveJobAttempts = Boolean(options.preserveJobAttempts || isAccountRotation);
+
     if (!this.isBatchVmRemux(batch)) {
-      const videoManager = new VideoEncodingManager();
-      try {
-        const account = this.resolveBatchKaggleAccount(batch.kaggleUsername);
-        await this.cleanupKaggleBatchResources(
-          videoManager,
-          account,
-          { kernelSlug: batch.kernelSlug, datasetSlug: batch.datasetSlug },
-          `batch #${batchId} failed`,
+      if (configuredAccount) {
+        const videoManager = new VideoEncodingManager();
+        try {
+          await this.cleanupKaggleBatchResources(
+            videoManager,
+            configuredAccount,
+            { kernelSlug: batch.kernelSlug, datasetSlug: batch.datasetSlug },
+            `batch #${batchId} failed`,
+          );
+        } catch {}
+      } else if (batch.kaggleUsername && (batch.kernelSlug || batch.datasetSlug)) {
+        log.info(
+          "Kaggle:Cleanup",
+          `Skipping Kaggle cleanup for failed Batch #${batchId}: account @${batch.kaggleUsername} is no longer configured in KAGGLE_ACCOUNTS.`,
         );
-      } catch {}
+      }
     }
 
     await db
@@ -4553,17 +4737,18 @@ export class PipelineEngineService {
       if (job.status === "completed") continue;
 
       const hasStagedFile = this.hasValidStagedFiles(job);
-      if (hasStagedFile && job.attempt < MAX_JOB_ATTEMPTS) {
+      if (hasStagedFile && (preserveJobAttempts || job.attempt < MAX_JOB_ATTEMPTS)) {
+        const nextAttempt = preserveJobAttempts ? job.attempt : job.attempt + 1;
         log.info(
           "PipelineEngine",
-          `Returning Job #${job.id} from failed Batch #${batchId} back to 'staged' (attempt ${job.attempt + 1}/${MAX_JOB_ATTEMPTS})`,
+          `Returning Job #${job.id} from failed Batch #${batchId} back to 'staged' (attempt ${nextAttempt}/${MAX_JOB_ATTEMPTS}${preserveJobAttempts ? ", attempt preserved" : ""})`,
         );
         await db
           .update(schema.pipelineJob)
           .set({
             status: "staged",
             batchId: null,
-            attempt: job.attempt + 1,
+            attempt: nextAttempt,
             lastError: `Previous Batch #${batchId} failed (${errorMsg}); re-staged for retry`,
             heartbeatAt: new Date(),
             updatedAt: new Date(),
@@ -4775,6 +4960,18 @@ export class PipelineEngineService {
       const videoManager = new VideoEncodingManager();
 
       for (const batch of activeBatches) {
+        if (
+          !this.isBatchVmRemux(batch) &&
+          batch.kaggleUsername &&
+          !this.findConfiguredKaggleAccount(batch.kaggleUsername)
+        ) {
+          const errMsg = `Kaggle account @${batch.kaggleUsername} was removed from KAGGLE_ACCOUNTS; re-staging batch jobs for active accounts`;
+          await this.handleBatchFailure(batch.id, errMsg, { preserveJobAttempts: true });
+          failedBatches++;
+          details.push(`Batch #${batch.id}: migrated off retired Kaggle account @${batch.kaggleUsername}`);
+          continue;
+        }
+
         const isTargetBatch = options.forceBatchId === batch.id;
         const isStale = !batch.heartbeatAt || batch.heartbeatAt < twoMinsAgo;
 
@@ -5690,16 +5887,37 @@ export class PipelineEngineService {
       await this.pushBatchKernel(batchId);
 
       const kernelStartTime = Date.now();
+      let hasEnteredRunning = false;
+      let consecutiveQueuedPolls = 0;
+      const pollIntervalSec = 75;
+      const maxQueuedPolls = Math.max(4, Math.ceil((KAGGLE_MAX_QUEUED_MINUTES * 60) / pollIntervalSec));
       while (Date.now() - kernelStartTime < 6 * 3600 * 1000) {
         // Gentle 75s kernel status polling interval to prevent Kaggle HTTP 429 rate limits
-        await new Promise((r) => setTimeout(r, 75_000));
+        await new Promise((r) => setTimeout(r, pollIntervalSec * 1000));
         const progress = await this.checkBatchKernelProgress(batchId);
         if (progress.state === "completed") {
           await this.finalizeCompletedBatch(batchId);
           return;
         }
         if (progress.state === "failed") {
-          throw new Error(progress.errorDetail || `Kernel failed with status ${progress.rawStatus}`);
+          const errMsg = progress.errorDetail || `Kernel failed with status ${progress.rawStatus}`;
+          await this.handleBatchFailure(batchId, errMsg, {
+            preserveJobAttempts: progress.rawStatus === "account_rotated",
+          });
+          throw new Error(errMsg);
+        }
+        if (progress.rawStatus === "queued" && !hasEnteredRunning) {
+          consecutiveQueuedPolls++;
+          if (consecutiveQueuedPolls >= maxQueuedPolls) {
+            const queuedMinutes = Math.round((consecutiveQueuedPolls * pollIntervalSec) / 60);
+            const stalledMsg = `Kaggle GPU kernel stuck in 'queued' on @${progress.kaggleUsername || "unknown"} for ${queuedMinutes}m (likely weekly GPU quota exhausted or Kaggle scheduler stall)`;
+            this.markKaggleAccountQueueStalled(progress.kaggleUsername || null);
+            await this.handleBatchFailure(batchId, stalledMsg, { preserveJobAttempts: true });
+            throw new Error(stalledMsg);
+          }
+        } else if (progress.rawStatus && progress.rawStatus !== "queued" && progress.rawStatus !== "polling_transient_err") {
+          hasEnteredRunning = true;
+          consecutiveQueuedPolls = 0;
         }
       }
       throw new Error("Kaggle kernel timed out after 6 hours");

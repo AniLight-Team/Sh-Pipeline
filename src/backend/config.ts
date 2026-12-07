@@ -79,6 +79,12 @@ export const KIRA_MAX_STAGING_BYTES = Math.floor(KIRA_MAX_STAGING_GB * 1024 * 10
 export const KIRA_MIN_FREE_SSD_BYTES = Math.floor(Math.max(5, parseInt(process.env.KIRA_MIN_FREE_SSD_GB || "12", 10)) * 1024 * 1024 * 1024);
 export const KIRA_PER_DOWNLOAD_RESERVE_BYTES = Math.floor(0.65 * 1024 * 1024 * 1024); // ~665 MB reserve per active download so 16+ concurrent downloads run smoothly within 56 GiB
 export const KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT = 2; // Kaggle allows 2 concurrent GPU sessions per account
+export const KAGGLE_MAX_QUEUED_MINUTES = Math.max(
+  5,
+  parseInt(process.env.KAGGLE_MAX_QUEUED_MINUTES || "20", 10),
+);
+export const KAGGLE_QUEUED_STALL_COOLDOWN_MS =
+  Math.max(5, parseInt(process.env.KAGGLE_QUEUED_STALL_COOLDOWN_MIN || "30", 10)) * 60 * 1000;
 
 // ── Pipeline 1: Local VM Direct-Remux Batch Guardrails (H.264 Container + Audio Copy/Convert) ──
 export const KIRA_VM_MAX_CONCURRENT_BATCHES = Math.max(1, parseInt(process.env.KIRA_VM_MAX_CONCURRENT_BATCHES || "2", 10));
