@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
@@ -9,6 +9,8 @@ import type {
   PipelineSubtitleTrack,
 } from "./types.js";
 import {
+  CAPTIONS_STORAGE_DRIVER,
+  CAPTIONS_STORAGE_DIR,
   CAPTIONS_R2_ACCOUNT_ID,
   CAPTIONS_R2_ACCESS_KEY_ID,
   CAPTIONS_R2_SECRET_ACCESS_KEY,
@@ -189,13 +191,39 @@ export function inspectMkvStreamsSync(filepath: string): Promise<MkvStreamProbe>
   });
 }
 
+export function resolveSafeLocalCaptionPath(rootDir: string, relKey: string): string {
+  const baseDir = path.resolve(rootDir);
+  const normalized = relKey.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || normalized.endsWith("/") || normalized.includes("\0")) {
+    throw new Error(`Invalid caption key: ${relKey}`);
+  }
+  const segments = normalized.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":"))) {
+    throw new Error(`Unsafe caption key segment in: ${relKey}`);
+  }
+  const targetPath = path.resolve(baseDir, ...segments);
+  if (!targetPath.startsWith(baseDir + path.sep)) {
+    throw new Error(`Path traversal rejected for caption key: ${relKey}`);
+  }
+  return targetPath;
+}
+
 export class SubtitleManager {
   private s3Client: S3Client | null = null;
   private bucket: string;
+  private driver: "local" | "r2";
+  private localDir: string;
 
-  constructor() {
+  constructor(options?: { driver?: "local" | "r2"; localDir?: string }) {
+    this.driver = options?.driver ?? CAPTIONS_STORAGE_DRIVER;
+    this.localDir = options?.localDir ?? CAPTIONS_STORAGE_DIR;
     this.bucket = CAPTIONS_R2_BUCKET_NAME;
-    if (CAPTIONS_R2_ACCOUNT_ID && CAPTIONS_R2_ACCESS_KEY_ID && CAPTIONS_R2_SECRET_ACCESS_KEY) {
+    if (
+      this.driver === "r2" &&
+      CAPTIONS_R2_ACCOUNT_ID &&
+      CAPTIONS_R2_ACCESS_KEY_ID &&
+      CAPTIONS_R2_SECRET_ACCESS_KEY
+    ) {
       this.s3Client = new S3Client({
         region: "auto",
         endpoint: `https://${CAPTIONS_R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
@@ -676,6 +704,20 @@ export class SubtitleManager {
     return extracted;
   }
 
+  private async writeLocalCaption(key: string, body: Buffer): Promise<void> {
+    const targetPath = resolveSafeLocalCaptionPath(this.localDir, key);
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o755 });
+    const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await fs.promises.writeFile(tmpPath, body, { mode: 0o644 });
+      await fs.promises.chmod(tmpPath, 0o644);
+      await fs.promises.rename(tmpPath, targetPath);
+    } catch (err) {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
   public async uploadSubtitles(
     subtitles: ExtractedSubtitleTrack[],
     animeId: number,
@@ -683,7 +725,9 @@ export class SubtitleManager {
     langType: string,
   ): Promise<R2SubtitleRecord[]> {
     if (subtitles.length === 0) return [];
-    if (!this.s3Client) throw new Error("Captions R2 client is not configured");
+    if (this.driver === "r2" && !this.s3Client) {
+      throw new Error("Captions R2 client is not configured");
+    }
 
     const effectiveBucketType = langType === "dub" ? "dub" : "sub";
     const uploadedRecords: R2SubtitleRecord[] = [];
@@ -693,13 +737,17 @@ export class SubtitleManager {
       const hash = createHash("sha256").update(fileBuffer).digest("hex");
       const key = `captions/${animeId}/${epNum}/${effectiveBucketType}/${hash}/${sub.language}.vtt`;
       const publicUrl = DEFAULT_SUBTITLE_PUBLIC_BASE ? `${DEFAULT_SUBTITLE_PUBLIC_BASE}/${key}` : key;
-      await this.s3Client.send(new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: fileBuffer,
-        ContentType: "text/vtt; charset=utf-8",
-        CacheControl: "public, max-age=31536000, immutable",
-      }), { abortSignal: AbortSignal.timeout(30_000) });
+      if (this.driver === "local") {
+        await this.writeLocalCaption(key, fileBuffer);
+      } else {
+        await this.s3Client!.send(new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: fileBuffer,
+          ContentType: "text/vtt; charset=utf-8",
+          CacheControl: "public, max-age=31536000, immutable",
+        }), { abortSignal: AbortSignal.timeout(30_000) });
+      }
 
       uploadedRecords.push({
         anime_id: animeId,
@@ -713,7 +761,10 @@ export class SubtitleManager {
         default_sub: sub.isDefaultSub,
         default_dub: sub.isDefaultDub,
       });
-      log.success("Subtitles", `Subtitle uploaded to R2: ${key} (${sub.label})`);
+      log.success(
+        "Subtitles",
+        `Subtitle stored (${this.driver}): ${key} (${sub.label})`,
+      );
     }
 
     return uploadedRecords;

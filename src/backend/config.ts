@@ -35,11 +35,18 @@ export const INTERNAL_SECRET = process.env.INTERNAL_SECRET || "";
 export const DATABASE_URL = process.env.DATABASE_URL || "";
 
 // ── Captions Cloudflare R2 Credentials ─────────────────────────
+export const CAPTIONS_STORAGE_DRIVER: "local" | "r2" =
+  (process.env.CAPTIONS_STORAGE_DRIVER || "local").toLowerCase() === "r2" ? "r2" : "local";
+export const CAPTIONS_STORAGE_DIR = process.env.CAPTIONS_STORAGE_DIR || "/srv/anilight-captions";
 export const CAPTIONS_R2_ACCOUNT_ID = process.env.CAPTIONS_R2_ACCOUNT_ID || "";
 export const CAPTIONS_R2_ACCESS_KEY_ID = process.env.CAPTIONS_R2_ACCESS_KEY_ID || "";
 export const CAPTIONS_R2_SECRET_ACCESS_KEY = process.env.CAPTIONS_R2_SECRET_ACCESS_KEY || "";
 export const CAPTIONS_R2_BUCKET_NAME = process.env.CAPTIONS_R2_BUCKET_NAME || "capthumb";
-export const DEFAULT_SUBTITLE_PUBLIC_BASE = (process.env.CAPTIONS_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+export const DEFAULT_SUBTITLE_PUBLIC_BASE = (
+  process.env.CAPTIONS_PUBLIC_BASE_URL ||
+  process.env.SUBTITLE_PUBLIC_BASE_URL ||
+  "https://subtl.satella.buzz"
+).replace(/\/+$/, "");
 
 // ── Transmission RPC Configuration ─────────────────────────────
 export const DEFAULT_TRANSMISSION_URL = process.env.TRANSMISSION_URL || "https://torrent.anilight.live/transmission/rpc";
