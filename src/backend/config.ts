@@ -66,22 +66,40 @@ export const EAGER_VM_DELETE = (process.env.EAGER_VM_DELETE || "true").toLowerCa
 export const MAX_JOB_ATTEMPTS = Math.max(1, parseInt(process.env.MAX_JOB_ATTEMPTS || "3", 10));
 export const MAX_BATCH_ATTEMPTS = Math.max(1, parseInt(process.env.MAX_BATCH_ATTEMPTS || "3", 10));
 
+// ── Kaggle Compute Mode (CPU libx264 default; GPU Dual-T4 optional) ──
+export type KaggleComputeMode = "cpu" | "gpu";
+export const KAGGLE_COMPUTE_MODE: KaggleComputeMode =
+  (process.env.KAGGLE_COMPUTE_MODE || "cpu").trim().toLowerCase() === "gpu" ? "gpu" : "cpu";
+export const KAGGLE_CPU_X264_PRESET = (process.env.KAGGLE_CPU_X264_PRESET || "faster").trim() || "faster";
+
 // ── Batching, Queue & SSD Storage Guardrails ───────────────────
 export const KIRA_BATCH_WINDOW_MIN = Math.max(1, parseInt(process.env.KIRA_BATCH_WINDOW_MIN || "30", 10));
 export const KIRA_BATCH_WINDOW_MS = KIRA_BATCH_WINDOW_MIN * 60 * 1000;
 export const KIRA_QUEUE_IDLE_SETTLE_MS = Math.max(10_000, parseInt(process.env.KIRA_QUEUE_IDLE_SETTLE_MS || "30000", 10));
-export const KIRA_BATCH_MAX_GB = Math.max(1, parseInt(process.env.KIRA_BATCH_MAX_GB || "10", 10));
+export const KIRA_BATCH_MAX_GB = Math.max(
+  1,
+  parseInt(process.env.KIRA_BATCH_MAX_GB || (KAGGLE_COMPUTE_MODE === "cpu" ? "6" : "10"), 10),
+);
 export const KIRA_BATCH_MAX_BYTES = Math.floor(KIRA_BATCH_MAX_GB * 1024 * 1024 * 1024);
 export const KIRA_BATCH_SAFE_MAX_BYTES = Math.min(98 * 1024 * 1024 * 1024, KIRA_BATCH_MAX_BYTES);
-export const KIRA_BATCH_MAX_ITEMS = Math.max(1, parseInt(process.env.KIRA_BATCH_MAX_ITEMS || "10", 10)); // Maximum 10 files per GPU batch
+export const KIRA_BATCH_MAX_ITEMS = Math.max(
+  1,
+  parseInt(process.env.KIRA_BATCH_MAX_ITEMS || (KAGGLE_COMPUTE_MODE === "cpu" ? "4" : "10"), 10),
+); // 4 episodes per CPU batch (10 per GPU batch) so Kaggle CPU runs finish well inside 12h session limits
 export const KIRA_MAX_STAGING_GB = Math.max(KIRA_BATCH_MAX_GB, parseInt(process.env.KIRA_MAX_STAGING_GB || "56", 10));
 export const KIRA_MAX_STAGING_BYTES = Math.floor(KIRA_MAX_STAGING_GB * 1024 * 1024 * 1024); // Strict 56 GiB cap
 export const KIRA_MIN_FREE_SSD_BYTES = Math.floor(Math.max(5, parseInt(process.env.KIRA_MIN_FREE_SSD_GB || "12", 10)) * 1024 * 1024 * 1024);
 export const KIRA_PER_DOWNLOAD_RESERVE_BYTES = Math.floor(0.65 * 1024 * 1024 * 1024); // ~665 MB reserve per active download so 16+ concurrent downloads run smoothly within 56 GiB
-export const KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT = 2; // Kaggle allows 2 concurrent GPU sessions per account
+export const KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT = Math.max(
+  1,
+  parseInt(
+    process.env.KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT || (KAGGLE_COMPUTE_MODE === "cpu" ? "3" : "2"),
+    10,
+  ),
+); // Kaggle allows up to 5 concurrent CPU commits (default 3 for stability) or 2 GPU sessions
 export const KAGGLE_MAX_QUEUED_MINUTES = Math.max(
   5,
-  parseInt(process.env.KAGGLE_MAX_QUEUED_MINUTES || "20", 10),
+  parseInt(process.env.KAGGLE_MAX_QUEUED_MINUTES || "30", 10),
 );
 export const KAGGLE_QUEUED_STALL_COOLDOWN_MS =
   Math.max(5, parseInt(process.env.KAGGLE_QUEUED_STALL_COOLDOWN_MIN || "30", 10)) * 60 * 1000;

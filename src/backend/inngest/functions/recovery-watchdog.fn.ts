@@ -6,6 +6,7 @@ import {
   MAX_JOB_ATTEMPTS,
   MAX_BATCH_ATTEMPTS,
   KIRA_DISCOVERY_CONCURRENCY,
+  KAGGLE_COMPUTE_MODE,
 } from "../../config.js";
 import { log } from "../../utils/logger.js";
 import { discoveryEvent, queuedDiscoveryCondition } from "../../engine/job-scheduling.js";
@@ -32,7 +33,8 @@ export const recoveryWatchdogFn = inngest.createFunction(
       const twoMinsAgo = new Date(now - 2 * 60 * 1000);
       const eightMinsAgo = new Date(now - 8 * 60 * 1000);
       const tenMinsAgo = new Date(now - 10 * 60 * 1000);
-      const sixHoursMs = 6 * 3600 * 1000;
+      const maxRuntimeHours = KAGGLE_COMPUTE_MODE === "cpu" ? 11.5 : 6;
+      const maxRuntimeMs = maxRuntimeHours * 3600 * 1000;
 
       // 0. Reconcile any stuck 'encoding' jobs/batches (including live Kaggle status check for stale batches)
       // and drain Pipeline 1 (2-at-a-time VM Direct-Remux queue — no batching)
@@ -113,7 +115,7 @@ export const recoveryWatchdogFn = inngest.createFunction(
           continue;
         }
         const runtimeMs = sb.startedAt ? now - sb.startedAt.getTime() : 0;
-        if (runtimeMs < sixHoursMs && sb.attempt <= MAX_BATCH_ATTEMPTS) {
+        if (runtimeMs < maxRuntimeMs && sb.attempt <= MAX_BATCH_ATTEMPTS) {
           log.info(
             "Watchdog",
             `Re-attaching stale Batch #${sb.id} (status: ${sb.status}, kernel: ${sb.kernelSlug || "none"})`,
@@ -127,7 +129,7 @@ export const recoveryWatchdogFn = inngest.createFunction(
           expiredBatchCount++;
           await PipelineEngineService.handleBatchFailure(
             sb.id,
-            "Batch timed out (>6h max runtime) on watchdog reconciliation",
+            `Batch timed out (>${maxRuntimeHours}h max runtime) on watchdog reconciliation`,
           );
         }
       }

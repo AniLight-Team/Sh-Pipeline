@@ -16,7 +16,13 @@ import type {
   VideoResolutionQuality,
 } from "./types.js";
 import { inspectMkvStreamsSync } from "./subtitles.manager.js";
-import { loadAccountsFromEnv, KIRA_VM_FFMPEG_THREADS } from "../config.js";
+import {
+  loadAccountsFromEnv,
+  KIRA_VM_FFMPEG_THREADS,
+  KAGGLE_COMPUTE_MODE,
+  KAGGLE_CPU_X264_PRESET,
+  type KaggleComputeMode,
+} from "../config.js";
 import { log } from "../utils/logger.js";
 import { uploadHfFiles, HF_UPLOAD_FUNCTION } from "./hf-upload.js";
 
@@ -1964,8 +1970,757 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
   }
 
   /**
-   * Pushes a strictly GPU-enabled Kaggle batch notebook.
-   * Automatically handles dataset IAM propagation delays if Kaggle reports dataset not yet visible.
+   * Generates an anime-tuned CPU-ONLY (libx264) Multi-Episode Batch Kernel script for Kaggle CPU workers:
+   * - Runs on Kaggle's unlimited-quota 4-vCPU / 30 GB RAM nodes with zero GPU queue dependency.
+   * - Uses libx264 (-preset faster by default) with anime-tuned x264 params (aq-mode=3, aq-strength=0.85,
+   *   deblock=1,1, psy-rd=0.6,0.0, bframes=4, b-pyramid=normal, rc-lookahead=30) that match or exceed
+   *   Turing h264_nvenc -preset p4 quality at smaller file sizes with cleaner flat gradients and dark scenes.
+   * - Single-decode multi-output filtergraph with balanced thread allocation across CPU cores, plus automatic
+   *   Tier 2 sequential per-quality and Tier 3 baseline veryfast fallbacks so encoding never fails on edge streams.
+   * - Identical zero-desync A/V pipeline, 30s "AniLight" RGBA watermark, dual-audio remux, and async HF uploader.
+   */
+  public generateBatchCpuKernelScript(
+    manifestItems: KiraBatchManifestItem[],
+    x264Preset: string = KAGGLE_CPU_X264_PRESET,
+  ): string {
+    const manifestB64 = Buffer.from(
+      JSON.stringify(manifestItems),
+      "utf8",
+    ).toString("base64");
+    const safePreset = /^[a-z0-9_-]+$/i.test(x264Preset) ? x264Preset : "faster";
+
+    return `
+import os, sys, json, base64, uuid, hashlib, subprocess, time, shutil, threading, importlib, queue
+
+print("=== AniLight Kaggle Batch CPU Transcoder (libx264 Anime-Tuned | 1080p + 720p + 480p Watermarked) ===", flush=True)
+
+ffmpeg_ver = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.splitlines()[0]
+print(f"[FFmpeg:System] {ffmpeg_ver}", flush=True)
+
+manifest = json.loads(base64.b64decode("${manifestB64}").decode("utf-8"))
+print(f"Batch Manifest loaded: {len(manifest)} episode job(s) to encode on CPU.", flush=True)
+
+# 1. VERIFY CPU CORES & LIBX264 ENCODER
+BATCH_START_TS = time.time()
+CPU_SOFT_BUDGET_SECONDS = 10 * 3600  # Gracefully save & defer remaining episodes before Kaggle's 12h CPU cap
+cpu_count = max(2, os.cpu_count() or 4)
+cpu_model = "unknown"
+try:
+    with open("/proc/cpuinfo", "r") as cf:
+        for line in cf:
+            if line.startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+except Exception:
+    pass
+
+enc_check = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+if "libx264" not in enc_check.stdout:
+    raise RuntimeError("FATAL: libx264 software encoder unavailable in FFmpeg!")
+
+def check_ffmpeg_caps():
+    dav1d, fdk_aac, has_fps_mode = False, False, False
+    try:
+        dres = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True)
+        dav1d = ("libdav1d" in dres.stdout)
+    except Exception:
+        pass
+    try:
+        fdk_aac = ("libfdk_aac" in enc_check.stdout)
+    except Exception:
+        pass
+    try:
+        help_all = subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True, text=True)
+        has_fps_mode = ("fps_mode" in help_all.stdout)
+    except Exception:
+        pass
+    return dav1d, fdk_aac, has_fps_mode
+
+has_libdav1d, has_fdk_aac, has_fps_mode = check_ffmpeg_caps()
+selected_preset = "${safePreset}"
+print(
+    f"CPU Verified: cores={cpu_count} ({cpu_model}), encoder=libx264, preset={selected_preset}, "
+    f"fps_mode={has_fps_mode}, libdav1d={has_libdav1d}, fdk_aac={has_fdk_aac}",
+    flush=True,
+)
+
+# 2. Ensure Pillow & huggingface_hub are installed and fresh
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "Pillow"], check=True)
+    importlib.invalidate_caches()
+    from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from huggingface_hub import batch_bucket_files, get_bucket_paths_info
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"], check=True)
+    for mod_key in [k for k in list(sys.modules.keys()) if k == "huggingface_hub" or k.startswith("huggingface_hub.")]:
+        del sys.modules[mod_key]
+    importlib.invalidate_caches()
+    from huggingface_hub import batch_bucket_files, get_bucket_paths_info
+
+# 3. Discover mounted dataset files in /kaggle/input (with retry for slow NFS mounts)
+start_search = time.time()
+input_file_map = {}
+all_video_files = []
+selective_input_files = {item["filename"].lower() for item in manifest if item.get("outputQualities") is not None}
+search_roots = ["/kaggle/input"]
+if os.path.exists("/root/.cache/kagglehub"):
+    search_roots.append("/root/.cache/kagglehub")
+
+while time.time() - start_search < 240:
+    input_file_map.clear()
+    all_video_files.clear()
+    for s_root in search_roots:
+        if not os.path.exists(s_root):
+            continue
+        for root, _, f_names in os.walk(s_root):
+            for f in f_names:
+                full_p = os.path.join(root, f)
+                input_file_map[f] = full_p
+                input_file_map[f.lower()] = full_p
+                if f.lower().endswith((".mkv", ".mp4", ".avi", ".webm")):
+                    all_video_files.append(full_p)
+    if all_video_files and selective_input_files.issubset(input_file_map):
+        if all((item["filename"] in input_file_map or item["filename"].lower() in input_file_map) for item in manifest) or len(all_video_files) >= len(manifest):
+            break
+    time.sleep(3)
+
+print(f"Discovered {len(all_video_files)} video file(s) in /kaggle/input: {all_video_files}", flush=True)
+if not all_video_files:
+    try:
+        diag = subprocess.run(["find", "/kaggle", "-maxdepth", "4"], capture_output=True, text=True).stdout
+        print(f"Diagnostic /kaggle tree:\\n{diag}", flush=True)
+    except Exception:
+        pass
+    raise RuntimeError("No input video files found in /kaggle/input! Ensure dataset was indexed before kernel push.")
+
+def resolve_input_file(item):
+    fname = item["filename"]
+    job_id = item["jobId"]
+    if fname in input_file_map and os.path.exists(input_file_map[fname]):
+        return input_file_map[fname]
+    if fname.lower() in input_file_map and os.path.exists(input_file_map[fname.lower()]):
+        return input_file_map[fname.lower()]
+    if item.get("outputQualities") is None:
+        prefix = f"input_{job_id}".lower()
+        for vf in all_video_files:
+            if os.path.basename(vf).lower().startswith(prefix):
+                return vf
+        if len(manifest) == 1 and len(all_video_files) == 1:
+            return all_video_files[0]
+    raise RuntimeError(f"Input file '{fname}' for job {job_id} not found in /kaggle/input (available: {[os.path.basename(x) for x in all_video_files]})")
+
+BASE_WORK_DIR = "/tmp/anilight_batch_work"
+os.makedirs(BASE_WORK_DIR, exist_ok=True)
+os.makedirs("/kaggle/working", exist_ok=True)
+
+# 4. Generate Crisp "AniLight" RGBA Watermark PNGs for 1080p, 720p, and 480p
+def find_system_font():
+    for f in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"
+    ]:
+        if os.path.exists(f):
+            return f
+    if os.path.exists("/usr/share/fonts"):
+        for root, _, fs_list in os.walk("/usr/share/fonts"):
+            for fn in fs_list:
+                if fn.lower().endswith(".ttf"):
+                    return os.path.join(root, fn)
+    return ""
+
+sys_font = find_system_font()
+
+def generate_watermark_png(output_path, text="AniLight", fontsize=18, alpha=125, border_alpha=90):
+    font = None
+    if sys_font:
+        try:
+            font = ImageFont.truetype(sys_font, fontsize)
+        except Exception:
+            pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    dummy = Image.new("RGBA", (400, 120), (0, 0, 0, 0))
+    d = ImageDraw.Draw(dummy)
+    try:
+        bbox = d.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+    except Exception:
+        tw, th = int(fontsize * len(text) * 0.6), int(fontsize * 1.2)
+
+    w = (tw + 14 + 1) & ~1
+    h = (th + 14 + 1) & ~1
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    text_color = (255, 255, 255, alpha)
+    border_color = (0, 0, 0, border_alpha)
+
+    try:
+        draw.text((4, 4), text, font=font, fill=text_color, stroke_width=1, stroke_fill=border_color)
+    except Exception:
+        draw.text((5, 5), text, font=font, fill=border_color)
+        draw.text((4, 4), text, font=font, fill=text_color)
+
+    img.save(output_path, format="PNG")
+    return w, h
+
+wm_1080_png = f"{BASE_WORK_DIR}/wm_1080.png"
+wm_720_png = f"{BASE_WORK_DIR}/wm_720.png"
+wm_480_png = f"{BASE_WORK_DIR}/wm_480.png"
+generate_watermark_png(wm_1080_png, "AniLight", fontsize=20, alpha=125, border_alpha=90)
+generate_watermark_png(wm_720_png, "AniLight", fontsize=14, alpha=125, border_alpha=90)
+generate_watermark_png(wm_480_png, "AniLight", fontsize=10, alpha=125, border_alpha=90)
+
+def probe_input_video(filepath):
+    try:
+        cmd = [
+            "ffprobe", "-v", "quiet", "-analyzeduration", "50M", "-probesize", "25M", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,codec_name,pix_fmt",
+            "-of", "json", filepath
+        ]
+        res = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
+        st = res.get("streams", [{}])[0]
+        w = int(st.get("width") or 1920)
+        h = int(st.get("height") or 1080)
+        v_codec = str(st.get("codec_name") or "").lower().strip()
+        pix_fmt = str(st.get("pix_fmt") or "yuv420p").lower().strip()
+
+        fps = "24000/1001"
+        for cand in (st.get("r_frame_rate"), st.get("avg_frame_rate")):
+            if not cand or not isinstance(cand, str):
+                continue
+            if "/" in cand:
+                n_str, d_str = cand.split("/", 1)
+                n_val, d_val = float(n_str or 0), float(d_str or 0)
+                if d_val > 0 and 1.0 <= (n_val / d_val) <= 120.0:
+                    val = n_val / d_val
+                    if abs(val - (24000.0 / 1001.0)) < 0.05 or abs(val - 23.976) < 0.05:
+                        fps = "24000/1001"
+                    elif abs(val - 24.0) < 0.01:
+                        fps = "24"
+                    elif abs(val - (30000.0 / 1001.0)) < 0.05 or abs(val - 29.97) < 0.05:
+                        fps = "30000/1001"
+                    elif abs(val - 30.0) < 0.01:
+                        fps = "30"
+                    elif abs(val - (60000.0 / 1001.0)) < 0.05 or abs(val - 59.94) < 0.05:
+                        fps = "60000/1001"
+                    elif abs(val - 60.0) < 0.01:
+                        fps = "60"
+                    else:
+                        fps = f"{int(n_val)}/{int(d_val)}"
+                    break
+            else:
+                val = float(cand)
+                if 1.0 <= val <= 120.0:
+                    if abs(val - (24000.0 / 1001.0)) < 0.05 or abs(val - 23.976) < 0.05:
+                        fps = "24000/1001"
+                    else:
+                        fps = str(round(val, 3))
+                    break
+        return w, h, fps, v_codec, pix_fmt
+    except Exception:
+        return 1920, 1080, "24000/1001", "h264", "yuv420p"
+
+${HF_UPLOAD_FUNCTION}
+
+# 5. Asynchronous Background Hugging Face Uploader (overlaps upload with next episode CPU encode)
+upload_lock = threading.Lock()
+completed_records = []
+completed_job_ids = []
+failed_jobs = []
+upload_queue = queue.Queue(maxsize=6)
+
+def save_checkpoint():
+    payload = {
+        "records": completed_records,
+        "completedJobIds": completed_job_ids,
+        "failedJobs": failed_jobs,
+    }
+    with open("/kaggle/working/result.json.tmp", "w") as rf:
+        json.dump(payload, rf)
+    os.replace("/kaggle/working/result.json.tmp", "/kaggle/working/result.json")
+
+def push_entries_to_hf(batch_to_push):
+    if not batch_to_push:
+        return
+    grouped = {}
+    for entry in batch_to_push:
+        hf = entry["hf"]
+        b_key = (hf["owner"], hf["bucket"], hf["token"])
+        grouped.setdefault(b_key, []).append(entry)
+
+    for (hf_owner, hf_bucket, hf_token), entries in grouped.items():
+        combined_add = []
+        for e in entries:
+            combined_add.extend(e["add_items"])
+
+        print(f"[HF:Upload] Uploading {len(combined_add)} MP4 file(s) ({len(entries)} ep(s)) to {hf_owner}/{hf_bucket}...", flush=True)
+        last_hf_err = None
+        uploaded_ok = False
+        for attempt in range(1, 5):
+            try:
+                upload_verified(f"{hf_owner}/{hf_bucket}", combined_add, hf_token)
+                uploaded_ok = True
+                break
+            except Exception as exc:
+                last_hf_err = exc
+                print(f"[HF:Warn] Upload attempt {attempt}/4 failed: {exc}", flush=True)
+                time.sleep(5 * attempt)
+
+        with upload_lock:
+            if uploaded_ok:
+                for e in entries:
+                    completed_records.extend(e["records"])
+                    if e["job_id"] not in completed_job_ids:
+                        completed_job_ids.append(e["job_id"])
+                    shutil.rmtree(e["work_dir"], ignore_errors=True)
+                print(f"[HF:Done] Uploaded & cleaned /tmp for job(s): {[e['job_id'] for e in entries]}", flush=True)
+            else:
+                for e in entries:
+                    failed_jobs.append({"jobId": e["job_id"], "error": f"HF upload failed: {last_hf_err}"})
+                    shutil.rmtree(e["work_dir"], ignore_errors=True)
+            save_checkpoint()
+
+def hf_uploader_loop():
+    while True:
+        first = upload_queue.get()
+        if first is None:
+            upload_queue.task_done()
+            break
+        batch = [first]
+        stop_after = False
+        while len(batch) < 4:
+            try:
+                nxt = upload_queue.get_nowait()
+                if nxt is None:
+                    stop_after = True
+                    break
+                batch.append(nxt)
+            except queue.Empty:
+                break
+        try:
+            push_entries_to_hf(batch)
+        finally:
+            for _ in batch:
+                upload_queue.task_done()
+            if stop_after:
+                upload_queue.task_done()
+                break
+
+uploader_thread = threading.Thread(target=hf_uploader_loop, daemon=True)
+uploader_thread.start()
+
+# 6. Core CPU Anime-Tuned libx264 Episode Transcoder
+def transcode_episode_on_cpu(item):
+    job_id = item["jobId"]
+    anime_id = item["animeId"]
+    ep_num = item["episodeNumber"]
+    raw_tracks = item.get("tracks") or []
+    hf = item["hf"]
+    requested_qualities = item.get("outputQualities")
+    if requested_qualities is None:
+        qualities = ("1080p", "720p", "480p")
+    else:
+        qualities = tuple(q for q in ("720p", "480p") if q in requested_qualities)
+        if not qualities or len(qualities) != len(requested_qualities):
+            raise RuntimeError(f"Job {job_id} has invalid lower-quality targets: {requested_qualities}")
+
+    tracks = []
+    for t_entry in raw_tracks:
+        t_label = str(t_entry[0]).lower()
+        t_idx = int(t_entry[1] or 0)
+        if t_label in ("sub", "dub"):
+            tracks.append([t_label, t_idx])
+    if not tracks:
+        raise RuntimeError(f"Job {job_id} has no verified audio tracks.")
+
+    src_input = resolve_input_file(item)
+    work_dir = f"{BASE_WORK_DIR}/job_{job_id}"
+    os.makedirs(work_dir, exist_ok=True)
+
+    t_ep_start = time.time()
+    in_width, in_height, in_fps, v_codec, pix_fmt = probe_input_video(src_input)
+
+    print(
+        f"\\n[Job {job_id}] Starting {', '.join(qualities)} CPU libx264 ({selected_preset}) encode for Anime {anime_id} Ep {ep_num} "
+        f"(codec={v_codec}, pix_fmt={pix_fmt}, fps={in_fps}, cores={cpu_count}, tracks={tracks})...",
+        flush=True,
+    )
+
+    primary_track_name, primary_a_idx = tracks[0]
+    primary_files = {
+        "1080p": f"{work_dir}/{primary_track_name}_1080p.mp4",
+        "720p": f"{work_dir}/{primary_track_name}_720p.mp4",
+        "480p": f"{work_dir}/{primary_track_name}_480p.mp4",
+    }
+
+    aac_codec_args = (
+        ["-c:a", "libfdk_aac", "-b:a", "256k", "-cutoff", "20000", "-ar", "48000", "-ac", "2"]
+        if has_fdk_aac
+        else ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"]
+    )
+    audio_sync_filter = "aresample=async=1000:min_hard_comp=0.100000:first_pts=0,asetpts=PTS-STARTPTS"
+
+    # Extract primary audio track verified during staging
+    primary_audio = f"{work_dir}/{primary_track_name}_audio.m4a"
+    a_cmd = [
+        "ffmpeg", "-hide_banner", "-y", "-v", "warning",
+        "-analyzeduration", "100M", "-probesize", "50M",
+        "-fflags", "+genpts+igndts+discardcorrupt",
+        "-vn", "-threads", str(min(2, cpu_count)), "-i", src_input,
+        "-map", f"0:a:{primary_a_idx}",
+        "-af", audio_sync_filter,
+    ] + aac_codec_args + [
+        "-avoid_negative_ts", "make_zero",
+        "-max_muxing_queue_size", "4096",
+        "-movflags", "+faststart",
+        primary_audio,
+    ]
+    subprocess.run(a_cmd, stdin=subprocess.DEVNULL, check=True)
+
+    # Extract secondary audio tracks (e.g. Dual-Audio dub)
+    if len(tracks) > 1:
+        for extra_track_name, extra_a_idx in tracks[1:]:
+            extra_audio = f"{work_dir}/{extra_track_name}_audio.m4a"
+            ea_cmd = [
+                "ffmpeg", "-hide_banner", "-y", "-v", "warning",
+                "-analyzeduration", "100M", "-probesize", "50M",
+                "-fflags", "+genpts+igndts+discardcorrupt",
+                "-vn", "-threads", str(min(2, cpu_count)), "-i", src_input,
+                "-map", f"0:a:{extra_a_idx}",
+                "-af", audio_sync_filter,
+            ] + aac_codec_args + [
+                "-avoid_negative_ts", "make_zero",
+                "-max_muxing_queue_size", "4096",
+                "-movflags", "+faststart",
+                extra_audio,
+            ]
+            subprocess.run(ea_cmd, stdin=subprocess.DEVNULL, check=True)
+
+    def clean_partials():
+        for q_k in qualities:
+            pf = primary_files[q_k]
+            if os.path.exists(pf):
+                try:
+                    os.remove(pf)
+                except Exception:
+                    pass
+
+    sw_dec_args = [
+        "-analyzeduration", "100M", "-probesize", "50M",
+        "-fflags", "+genpts+igndts+discardcorrupt",
+        "-threads", str(cpu_count),
+        "-err_detect", "ignore_err",
+    ]
+    if v_codec == "av1" and has_libdav1d:
+        sw_dec_args = [
+            "-analyzeduration", "100M", "-probesize", "50M",
+            "-fflags", "+genpts+igndts+discardcorrupt",
+            "-c:v", "libdav1d",
+            "-threads", str(cpu_count),
+            "-err_detect", "ignore_err",
+        ]
+
+    fps_sync_flags = ["-fps_mode", "cfr"] if has_fps_mode else ["-vsync", "cfr"]
+
+    # Anime-tuned x264 parameters matching/beating Turing h264_nvenc -preset p4 quality with crisp lineart & clean darks:
+    # - subme=6 activates rate-distortion optimization on I/P frames so psy-rd actually runs (faster defaults to subme=4)
+    # - aq-mode=3 (dark-scene auto-variance AQ) prevents banding on dark anime scenes
+    # - aq-strength=0.85 balances cel-shaded flat surfaces vs sharp outlines
+    # - deblock=1,1 (animation-tune deblocking) eliminates flat-area blocks without softening lineart
+    # - psy-rd=0.6,0.0 avoids ringing/halos around high-contrast anime edges
+    # - bframes=4 + b-pyramid=normal + rc-lookahead=30 exploits repeated anime frames with clean VBV control
+    anime_x264_base = (
+        "subme=6:aq-mode=3:aq-strength=0.85:deblock=1,1:psy-rd=0.6,0.0:"
+        "bframes=4:b-pyramid=normal:b-adapt=1:rc-lookahead=30:"
+        "keyint=240:min-keyint=24:scenecut=40:open-gop=0"
+    )
+
+    quality_profiles = {
+        "1080p": {"crf": "20", "maxrate": "6500k", "bufsize": "13000k", "level": "4.1", "ref": 2},
+        "720p": {"crf": "21", "maxrate": "3500k", "bufsize": "7000k", "level": "4.1", "ref": 3},
+        "480p": {"crf": "22", "maxrate": "1600k", "bufsize": "3200k", "level": "3.1", "ref": 3},
+    }
+
+    def build_x264_output_args(q_name, enc_threads, baseline_safe=False):
+        prof = quality_profiles[q_name]
+        common_tail = [
+            "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "copy",
+            "-metadata", "title=AniLight",
+            "-metadata", "comment=AniLight",
+        ] + fps_sync_flags + [
+            "-r", str(in_fps),
+            "-avoid_negative_ts", "make_zero",
+            "-max_muxing_queue_size", "4096",
+            "-movflags", "+faststart",
+            primary_files[q_name],
+        ]
+        if baseline_safe:
+            return [
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", prof["crf"],
+                "-maxrate", prof["maxrate"], "-bufsize", prof["bufsize"],
+                "-profile:v", "high", "-level:v", prof["level"],
+                "-g", "240", "-threads", str(enc_threads),
+            ] + common_tail
+        x264_params = f"{anime_x264_base}:ref={prof['ref']}:threads={enc_threads}:lookahead-threads=1"
+        return [
+            "-c:v", "libx264", "-preset", selected_preset, "-crf", prof["crf"],
+            "-maxrate", prof["maxrate"], "-bufsize", prof["bufsize"],
+            "-profile:v", "high", "-level:v", prof["level"],
+            "-x264-params", x264_params,
+        ] + common_tail
+
+    # Bicubic + accurate rounding avoids Lanczos ringing halos and 10-bit->8-bit rounding banding while staying fast on CPU
+    scale_flags = "bicubic+accurate_rnd"
+    v1080_scale = "format=yuv420p" if in_height == 1080 else f"scale=-2:1080:flags={scale_flags},format=yuv420p"
+
+    wm_input_1080 = ["-framerate", str(in_fps), "-loop", "1", "-t", "30", "-i", wm_1080_png]
+    wm_input_720 = ["-framerate", str(in_fps), "-loop", "1", "-t", "30", "-i", wm_720_png]
+    wm_input_480 = ["-framerate", str(in_fps), "-loop", "1", "-t", "30", "-i", wm_480_png]
+    wm_inputs_all = wm_input_1080 + wm_input_720 + wm_input_480
+    wm_inputs_lower = wm_input_720 + wm_input_480
+
+    fc_1080_only = (
+        f"[0:v:0]setpts=PTS-STARTPTS,{v1080_scale}[b1080];"
+        "[1:v:0]format=rgba[wm1080];"
+        "[b1080][wm1080]overlay=x=20:y=18:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out1080]"
+    )
+    fc_720_only = (
+        f"[0:v:0]setpts=PTS-STARTPTS,scale=-2:720:flags={scale_flags},format=yuv420p[b720];"
+        "[1:v:0]format=rgba[wm720];"
+        "[b720][wm720]overlay=x=14:y=12:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out720]"
+    )
+    fc_480_only = (
+        f"[0:v:0]setpts=PTS-STARTPTS,scale=-2:480:flags={scale_flags},format=yuv420p[b480];"
+        "[1:v:0]format=rgba[wm480];"
+        "[b480][wm480]overlay=x=10:y=8:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out480]"
+    )
+    fc_lower_2 = (
+        f"[0:v:0]setpts=PTS-STARTPTS,scale=-2:720:flags={scale_flags},format=yuv420p,split=2[b720][s720];"
+        f"[s720]scale=-2:480:flags={scale_flags},format=yuv420p[b480];"
+        "[1:v:0]format=rgba[wm720];"
+        "[2:v:0]format=rgba[wm480];"
+        "[b720][wm720]overlay=x=14:y=12:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out720];"
+        "[b480][wm480]overlay=x=10:y=8:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out480]"
+    )
+    fc_all_3 = (
+        f"[0:v:0]setpts=PTS-STARTPTS,{v1080_scale},split=2[b1080][s1080];"
+        f"[s1080]scale=-2:720:flags={scale_flags},format=yuv420p,split=2[b720][s720];"
+        f"[s720]scale=-2:480:flags={scale_flags},format=yuv420p[b480];"
+        "[1:v:0]format=rgba[wm1080];"
+        "[2:v:0]format=rgba[wm720];"
+        "[3:v:0]format=rgba[wm480];"
+        "[b1080][wm1080]overlay=x=20:y=18:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out1080];"
+        "[b720][wm720]overlay=x=14:y=12:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out720];"
+        "[b480][wm480]overlay=x=10:y=8:enable='between(t,0,30)':eof_action=pass:format=auto,format=yuv420p[out480]"
+    )
+
+    def single_quality_command(quality, baseline_safe=False):
+        wm_args, filter_graph = {
+            "1080p": (wm_input_1080, fc_1080_only),
+            "720p": (wm_input_720, fc_720_only),
+            "480p": (wm_input_480, fc_480_only),
+        }[quality]
+        return (
+            ["ffmpeg", "-hide_banner", "-y", "-v", "warning"] + sw_dec_args +
+            ["-i", src_input] + wm_args + ["-i", primary_audio,
+             "-filter_complex", filter_graph, "-map", f"[out{quality[:-1]}]", "-map", "2:a:0"] +
+            build_x264_output_args(quality, cpu_count, baseline_safe=baseline_safe)
+        )
+
+    def lower_quality_command():
+        t720 = max(2, cpu_count - 1)
+        t480 = max(1, min(2, cpu_count - 2))
+        return (
+            ["ffmpeg", "-hide_banner", "-y", "-v", "warning"] + sw_dec_args +
+            ["-i", src_input] + wm_inputs_lower + ["-i", primary_audio,
+             "-filter_complex", fc_lower_2,
+             "-map", "[out720]", "-map", "3:a:0"] + build_x264_output_args("720p", t720) +
+            ["-map", "[out480]", "-map", "3:a:0"] + build_x264_output_args("480p", t480)
+        )
+
+    def all_qualities_command():
+        t1080 = max(2, cpu_count - 1)
+        t720 = max(1, min(2, cpu_count - 2))
+        t480 = 1
+        return (
+            ["ffmpeg", "-hide_banner", "-y", "-v", "warning"] + sw_dec_args +
+            ["-i", src_input] + wm_inputs_all + ["-i", primary_audio,
+             "-filter_complex", fc_all_3,
+             "-map", "[out1080]", "-map", "4:a:0"] + build_x264_output_args("1080p", t1080) +
+            ["-map", "[out720]", "-map", "4:a:0"] + build_x264_output_args("720p", t720) +
+            ["-map", "[out480]", "-map", "4:a:0"] + build_x264_output_args("480p", t480)
+        )
+
+    encode_ok = False
+
+    # Tier 1: Single-decode multi-output libx264 (decodes source MKV/MP4 only once)
+    if requested_qualities is not None:
+        if len(qualities) == 2:
+            encode_ok = (subprocess.run(lower_quality_command(), stdin=subprocess.DEVNULL).returncode == 0)
+        else:
+            encode_ok = (subprocess.run(single_quality_command(qualities[0]), stdin=subprocess.DEVNULL).returncode == 0)
+    else:
+        encode_ok = (subprocess.run(all_qualities_command(), stdin=subprocess.DEVNULL).returncode == 0)
+
+    # Tier 2 fallback: Sequential per-quality anime-tuned libx264 (full CPU threads per quality)
+    if not encode_ok and len(qualities) > 1:
+        clean_partials()
+        print(f"[Job {job_id}] Retrying sequential {', '.join(qualities)} libx264 ({selected_preset}) on CPU...", flush=True)
+        encode_ok = all(
+            subprocess.run(single_quality_command(q, baseline_safe=False), stdin=subprocess.DEVNULL).returncode == 0
+            for q in qualities
+        )
+
+    # Tier 3 fallback: Safe baseline libx264 veryfast without custom x264-params
+    if not encode_ok:
+        clean_partials()
+        print(f"[Job {job_id}] Retrying safe baseline libx264 (veryfast) on CPU...", flush=True)
+        encode_ok = all(
+            subprocess.run(single_quality_command(q, baseline_safe=True), stdin=subprocess.DEVNULL).returncode == 0
+            for q in qualities
+        )
+
+    if not encode_ok:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(f"CPU libx264 transcode failed across all tiers for Job {job_id}.")
+
+    # Remux additional audio tracks (e.g. Dual-Audio dub) into the encoded video streams
+    if len(tracks) > 1:
+        for extra_track_name, _ in tracks[1:]:
+            extra_audio = f"{work_dir}/{extra_track_name}_audio.m4a"
+            for q_name in qualities:
+                out_mp4 = f"{work_dir}/{extra_track_name}_{q_name}.mp4"
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-y", "-v", "warning",
+                    "-i", primary_files[q_name], "-i", extra_audio,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "copy",
+                    "-metadata", "title=AniLight",
+                    "-metadata", "comment=AniLight",
+                    "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart",
+                    out_mp4
+                ], stdin=subprocess.DEVNULL, check=True)
+
+    # Verify each requested quality and build the SHA-256 + HF upload manifest
+    job_records = []
+    job_add_items = []
+    for t_name, _ in tracks:
+        f1 = uuid.uuid4().hex
+        f2 = uuid.uuid4().hex
+        for q_name in qualities:
+            mp4_path = f"{work_dir}/{t_name}_{q_name}.mp4"
+            if not os.path.exists(mp4_path) or os.path.getsize(mp4_path) < 10240:
+                raise RuntimeError(f"Encoded output missing or empty for Job {job_id} ({t_name} {q_name})")
+            h = hashlib.sha256()
+            with open(mp4_path, "rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    h.update(chunk)
+            sha = h.hexdigest()
+            remote_path = f"{f1}/{f2}/{q_name}.mp4"
+            down_url = f"https://huggingface.co/buckets/{hf['owner']}/{hf['bucket']}/resolve/{remote_path}"
+
+            rec = {
+                "job_id": job_id,
+                "anime_id": anime_id,
+                "episode_number": ep_num,
+                "type": t_name,
+                "quality": q_name,
+                "sha256": sha,
+                "metadata": {
+                    "container": "mp4",
+                    "size": os.path.getsize(mp4_path),
+                    "watermarked": True,
+                    "encoder": "libx264_cpu",
+                    "preset": selected_preset,
+                },
+                "huggingface": {
+                    "owner": hf["owner"],
+                    "repo": hf["bucket"],
+                    "path": remote_path,
+                    "downloadUrl": down_url,
+                },
+            }
+            job_records.append(rec)
+            job_add_items.append((mp4_path, remote_path))
+
+    print(f"[Job {job_id}] Encoded {', '.join(qualities)} on CPU in {time.time() - t_ep_start:.1f}s! Queuing HF upload.", flush=True)
+
+    upload_queue.put({
+        "job_id": job_id,
+        "work_dir": work_dir,
+        "records": job_records,
+        "hf": hf,
+        "add_items": job_add_items,
+    })
+
+# 7. Execute episodes sequentially on this CPU worker (parallelism scales across Kaggle CPU notebooks & accounts)
+for idx_m, m_item in enumerate(manifest):
+    elapsed_sec = time.time() - BATCH_START_TS
+    if idx_m > 0 and elapsed_sec >= CPU_SOFT_BUDGET_SECONDS:
+        defer_msg = f"Deferred to next CPU batch: approached {CPU_SOFT_BUDGET_SECONDS // 3600}h Kaggle session time budget after {elapsed_sec / 3600:.1f}h"
+        print(f"[Job {m_item['jobId']}] {defer_msg}", flush=True)
+        with upload_lock:
+            failed_jobs.append({"jobId": m_item["jobId"], "error": defer_msg})
+            save_checkpoint()
+        continue
+    try:
+        transcode_episode_on_cpu(m_item)
+    except Exception as err:
+        print(f"[Job {m_item['jobId']}] ERROR on CPU: {err}", flush=True)
+        shutil.rmtree(f"{BASE_WORK_DIR}/job_{m_item['jobId']}", ignore_errors=True)
+        with upload_lock:
+            failed_jobs.append({"jobId": m_item["jobId"], "error": str(err)})
+            save_checkpoint()
+
+# 8. Wait for HF background uploader thread to finish and write final result.json
+upload_queue.put(None)
+uploader_thread.join()
+shutil.rmtree(BASE_WORK_DIR, ignore_errors=True)
+
+if len(completed_job_ids) == 0 and len(failed_jobs) > 0:
+    raise RuntimeError(f"All {len(failed_jobs)} job(s) failed CPU encoding: {json.dumps(failed_jobs)}")
+
+final_output = {
+    "records": completed_records,
+    "completedJobIds": completed_job_ids,
+    "failedJobs": failed_jobs,
+}
+with open("/kaggle/working/result.json", "w") as rf:
+    json.dump(final_output, rf)
+
+print(f"__TASK_RESULT__={json.dumps(final_output)}", flush=True)
+print("KAGGLE_JOB_COMPLETE", flush=True)
+`;
+  }
+
+  public generateBatchKernelScript(
+    manifestItems: KiraBatchManifestItem[],
+    computeMode: KaggleComputeMode = KAGGLE_COMPUTE_MODE,
+  ): string {
+    return computeMode === "gpu"
+      ? this.generateBatchGpuKernelScript(manifestItems)
+      : this.generateBatchCpuKernelScript(manifestItems);
+  }
+
+  /**
+   * Pushes a Kaggle batch notebook in the configured compute mode (CPU libx264 default, or Dual-T4 GPU).
+   * Automatically handles dataset IAM propagation delays and fails fast on session concurrency limits
+   * so the caller can rotate to an alternate Kaggle account immediately.
    */
   public async pushBatchGpuKernel(
     datasetSlug: string,
@@ -1974,17 +2729,39 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
     username: string,
     key: string,
     onHeartbeat?: () => Promise<void>,
+    computeMode: KaggleComputeMode = KAGGLE_COMPUTE_MODE,
   ): Promise<void> {
+    const isGpu = computeMode === "gpu";
     const acceleratorShape = "NvidiaTeslaT4";
-    const kernelCode = this.generateBatchGpuKernelScript(manifestItems);
+    const kernelCode = this.generateBatchKernelScript(manifestItems, computeMode);
+    const modeLabel = isGpu ? `GPU (${acceleratorShape})` : `CPU (libx264 ${KAGGLE_CPU_X264_PRESET})`;
 
     log.info(
       "Kaggle:Kernel",
-      `Pushing GPU-ONLY batch kernel '${username}/${kernelSlug}' (${manifestItems.length} episode(s), Shape: '${acceleratorShape}', Dataset: '${username}/${datasetSlug}')...`,
+      `Pushing ${modeLabel} batch kernel '${username}/${kernelSlug}' (${manifestItems.length} episode(s), Dataset: '${username}/${datasetSlug}')...`,
     );
 
     let pushed = false;
     let lastErr: any = null;
+
+    const pushPayload: Record<string, any> = {
+      slug: `${username}/${kernelSlug}`,
+      newTitle: kernelSlug,
+      text: kernelCode,
+      language: "python",
+      kernelType: "script",
+      isPrivate: true,
+      enableGpu: isGpu,
+      enableTpu: false,
+      enableInternet: true,
+      datasetDataSources: [`${username}/${datasetSlug}`],
+      competitionDataSources: [],
+      kernelDataSources: [],
+      modelDataSources: [],
+    };
+    if (isGpu) {
+      pushPayload.machineShape = acceleratorShape;
+    }
 
     for (let pushAttempt = 1; pushAttempt <= 6; pushAttempt++) {
       if (onHeartbeat) {
@@ -1997,22 +2774,7 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
           key,
           {
             method: "POST",
-            payload: {
-              slug: `${username}/${kernelSlug}`,
-              newTitle: kernelSlug,
-              text: kernelCode,
-              language: "python",
-              kernelType: "script",
-              isPrivate: true,
-              enableGpu: true,
-              enableTpu: false,
-              enableInternet: true,
-              machineShape: acceleratorShape,
-              datasetDataSources: [`${username}/${datasetSlug}`],
-              competitionDataSources: [],
-              kernelDataSources: [],
-              modelDataSources: [],
-            },
+            payload: pushPayload,
           },
         );
 
@@ -2020,7 +2782,7 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
           throw new Error(`REST kernels/push error: ${pushRes.error}`);
         }
         pushed = true;
-        log.success("Kaggle:Kernel", `Kernel '${username}/${kernelSlug}' pushed and queued on Kaggle GPU!`);
+        log.success("Kaggle:Kernel", `Kernel '${username}/${kernelSlug}' pushed and queued on Kaggle ${isGpu ? "GPU" : "CPU"}!`);
         break;
       } catch (err: any) {
         lastErr = err;
@@ -2031,6 +2793,10 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
         );
         if (onHeartbeat) {
           await onHeartbeat().catch(() => {});
+        }
+        // Fail fast on per-account session concurrency or quota errors so caller rotates immediately to another account
+        if (/maximum batch (?:cpu|gpu) session count|concurrency limit|quota exceeded/i.test(errMsg)) {
+          break;
         }
         if (pushAttempt < 6) {
           // If dataset was still propagating on Kaggle IAM, wait for it before next push attempt
@@ -2048,7 +2814,7 @@ print("KAGGLE_JOB_COMPLETE", flush=True)
 
     if (!pushed) {
       throw new Error(
-        `Failed to push Kaggle GPU kernel '${username}/${kernelSlug}' after 6 attempts: ${lastErr?.message || lastErr}`,
+        `Failed to push Kaggle ${isGpu ? "GPU" : "CPU"} kernel '${username}/${kernelSlug}' after retries: ${lastErr?.message || lastErr}`,
       );
     }
   }

@@ -269,10 +269,10 @@ export interface ActiveBatchSummary {
 
 export interface KaggleAccountStatus {
   username: string;
-  activeTasks: number; // 0, 1, or 2
-  maxTasks: number; // strictly 2
-  isBusy: boolean; // activeTasks >= 2
-  slots: [boolean, boolean]; // [slot1Occupied, slot2Occupied]
+  activeTasks: number;
+  maxTasks: number;
+  isBusy: boolean;
+  slots: boolean[];
 }
 
 export interface StagedFileDiskEntry {
@@ -309,9 +309,11 @@ export interface PipelineStats {
   activeBatches: ActiveBatchSummary[];
   concurrency: {
     active: number;
-    max: number; // total kaggle accounts * 2
+    max: number; // total kaggle accounts * maxPerAccount
     accountsCount: number;
-    maxPerAccount: number; // 2
+    maxPerAccount: number;
+    computeMode?: "cpu" | "gpu";
+    x264Preset?: string;
     vmActive?: number;
     vmMax?: number;
     discoveryConcurrency?: number;
@@ -333,6 +335,7 @@ export interface PipelineStats {
     stagedBytes: number;
     stagedCount: number;
     maxBatchItems: number;
+    maxBatchBytes?: number;
     maxStagingBytes: number;
     minFreeBytes: number;
     stagingDir: string;
@@ -350,6 +353,7 @@ export interface PipelineStats {
     lastWatchdogRun: string | null;
     pendingCallbacks?: number;
     executionPolicy?: PipelineExecutionPolicy;
+    kaggleComputeMode?: "cpu" | "gpu";
   };
 }
 

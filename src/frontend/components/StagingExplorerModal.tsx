@@ -119,7 +119,7 @@ export function StagingExplorerModal({
               Where Staged Files Are Stored & Managed
             </h3>
             <p className="text-xs text-[#817a70] mt-0.5">
-              Downloaded episode MKVs are moved out of Transmission into the isolated local SSD staging buffer before Pipeline 1 (VM Direct Remux) or Pipeline 2 (Kaggle GPU Batch) execution.
+              Downloaded episode MKVs are moved out of Transmission into the isolated local SSD staging buffer before Pipeline 1 (VM Direct Remux) or Pipeline 2 (Kaggle CPU Batch) execution.
             </p>
           </div>
           <button
@@ -272,7 +272,7 @@ export function StagingExplorerModal({
                 Staging directory is currently empty (0 bytes on disk)
               </p>
               <p className="mt-1">
-                When episodes finish downloading in Transmission, their 1080p/720p/480p MKV files are staged here until VM Remux or Kaggle GPU upload completes.
+                When episodes finish downloading in Transmission, their 1080p/720p/480p MKV files are staged here until VM Remux or Kaggle CPU upload completes.
               </p>
             </div>
           ) : (
@@ -322,7 +322,7 @@ export function StagingExplorerModal({
                         {file.pipelineType === "vm_remux" ? (
                           <span className="text-[#52734c]">Pipeline 1 (VM)</span>
                         ) : file.pipelineType === "kaggle_gpu" ? (
-                          <span className="text-[#9a563b]">Pipeline 2 (GPU)</span>
+                          <span className="text-[#9a563b]">Pipeline 2 (Kaggle)</span>
                         ) : (
                           <span className="text-[#817a70]">—</span>
                         )}

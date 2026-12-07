@@ -7,7 +7,7 @@ import { TsukihimeClient } from "../engine/tsukihime.client.js";
 import { ReleaseFilter } from "../engine/release-filter.js";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { INTERNAL_SECRET, TorrentEntryNotFoundException } from "../config.js";
+import { INTERNAL_SECRET, KAGGLE_COMPUTE_MODE, TorrentEntryNotFoundException } from "../config.js";
 import { discoveryEvent, resetRetryMetadata } from "../engine/job-scheduling.js";
 import { inngest } from "../inngest/client.js";
 import { log } from "../utils/logger.js";
@@ -133,11 +133,12 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       await dispatchBatchExecution(bId);
     }
 
+    const kaggleLabel = KAGGLE_COMPUTE_MODE === "cpu" ? "Kaggle CPU (libx264)" : "Kaggle GPU";
     const policyLabel =
       policy === "vm_remux_only"
         ? "Pipeline 1 Only (VM H.264 Remux)"
         : policy === "kaggle_gpu_only"
-          ? "Pipeline 2 Only (Kaggle GPU)"
+          ? `Pipeline 2 Only (${kaggleLabel})`
           : "Both Pipelines (Auto Waterfall)";
 
     return {
@@ -670,12 +671,14 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         await dispatchBatchExecution(bId);
       }
 
+      const kaggleEncodeLabel = KAGGLE_COMPUTE_MODE === "cpu" ? "Kaggle CPU Encode (libx264)" : "Kaggle GPU Encode";
+      const kaggleBatchLabel = KAGGLE_COMPUTE_MODE === "cpu" ? "CPU" : "GPU";
       return {
         ok: true,
         affected: updatedCount,
         startedVmJobIds: startedVmIds,
         dispatchedBatchIds: sealed,
-        message: `Updated ${updatedCount} job(s) to ${targetMode === "vm_remux" ? "VM Direct Remux (-c:v copy, 2-slot queue)" : "Kaggle GPU Encode"}${startedVmIds.length > 0 ? ` and started ${startedVmIds.length} VM remux slot(s)` : ""}${sealed.length > 0 ? ` and dispatched ${sealed.length} GPU batch(es)` : ""}.`,
+        message: `Updated ${updatedCount} job(s) to ${targetMode === "vm_remux" ? "VM Direct Remux (-c:v copy, 2-slot queue)" : kaggleEncodeLabel}${startedVmIds.length > 0 ? ` and started ${startedVmIds.length} VM remux slot(s)` : ""}${sealed.length > 0 ? ` and dispatched ${sealed.length} ${kaggleBatchLabel} batch(es)` : ""}.`,
       };
     }
 
@@ -901,13 +904,13 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             continue;
           }
           const isVmRemux = PipelineEngineService.isBatchVmRemux(batch);
-          const hasConfiguredAccount = isVmRemux || Boolean(PipelineEngineService.findConfiguredKaggleAccount(batch.kaggleUsername));
           await db
             .update(schema.pipelineBatch)
             .set({
               status: "created",
               lastError: null,
-              kaggleUsername: hasConfiguredAccount ? batch.kaggleUsername : null,
+              // Reset Kaggle account on retry so least-loaded healthy account across the pool is chosen
+              kaggleUsername: isVmRemux ? batch.kaggleUsername : null,
               datasetSlug: isVmRemux ? "vm-direct-remux" : null,
               kernelSlug: isVmRemux ? "ffmpeg-copy-remux" : null,
               attempt: batch.attempt + 1,
@@ -1078,13 +1081,13 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
       const isVmRemux = PipelineEngineService.isBatchVmRemux(batch);
-      const hasConfiguredAccount = isVmRemux || Boolean(PipelineEngineService.findConfiguredKaggleAccount(batch.kaggleUsername));
       await db
         .update(schema.pipelineBatch)
         .set({
           status: "created",
           lastError: null,
-          kaggleUsername: hasConfiguredAccount ? batch.kaggleUsername : null,
+          // Reset Kaggle account on retry so least-loaded healthy account across the pool is chosen
+          kaggleUsername: isVmRemux ? batch.kaggleUsername : null,
           datasetSlug: isVmRemux ? "vm-direct-remux" : null,
           kernelSlug: isVmRemux ? "ffmpeg-copy-remux" : null,
           attempt: batch.attempt + 1,
@@ -1122,7 +1125,7 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       message:
         syncRes.failedBatches > 0 || syncRes.completedBatches > 0 || syncRes.reconciledJobs > 0
           ? `Live Sync resolved ${syncRes.failedBatches} errored batch(es), ${syncRes.completedBatches} completed batch(es), and ${syncRes.reconciledJobs} stuck encoding job(s).`
-          : `Verified all active VM Remux & Kaggle GPU encoding tasks (${startedVmJobIds.length} VM slot(s) started, ${sealedBatchIds.length} batch(es) sealed).`,
+          : `Verified all active VM Remux & Kaggle ${KAGGLE_COMPUTE_MODE === "cpu" ? "CPU" : "GPU"} encoding tasks (${startedVmJobIds.length} VM slot(s) started, ${sealedBatchIds.length} batch(es) sealed).`,
     };
   });
 

@@ -18,7 +18,7 @@ interface NavbarProps {
 const VIEW_LABELS: Record<string, string> = {
   dashboard: "Operations Overview",
   jobs: "Encoding Jobs Queue",
-  batches: "GPU Batches & Cluster",
+  batches: "Kaggle Batches & Cluster",
   terminal: "Live Telemetry Console",
 };
 
@@ -44,6 +44,7 @@ export function Navbar({
 }: NavbarProps) {
   const activeSlots = stats?.concurrency?.active ?? 0;
   const maxSlots = stats?.concurrency?.max ?? 2;
+  const computeShort = stats?.concurrency?.computeMode === "gpu" ? "GPU" : "CPU";
   const stagedCount = stats?.storage?.stagedCount ?? 0;
   const encodingCount = stats?.queue?.encoding ?? 0;
   const uptime = formatUptime(stats?.engine?.uptimeSeconds);
@@ -94,7 +95,7 @@ export function Navbar({
             ·
           </span>
           <span className="hidden xl:inline text-[#949bb0]">
-            GPU {activeSlots}/{maxSlots}
+            Kaggle {computeShort} {activeSlots}/{maxSlots}
           </span>
         </div>
       </div>
@@ -105,7 +106,7 @@ export function Navbar({
         {onChangePolicy && (
           <div
             className="hidden lg:flex items-center bg-[#0c0e14] p-0.5 rounded-lg border border-[#1e2230] text-[11px] font-mono"
-            title="Pipeline Execution Policy: restrict processing to Pipeline 1 (VM H.264) or Pipeline 2 (Kaggle GPU) and mark incompatible anime as skipped"
+            title={`Pipeline Execution Policy: restrict processing to Pipeline 1 (VM H.264) or Pipeline 2 (Kaggle ${computeShort}) and mark incompatible anime as skipped`}
           >
             <button
               type="button"
@@ -160,7 +161,7 @@ export function Navbar({
             type="button"
             onClick={onSyncEncoding}
             className="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
-            title="Live poll Kaggle GPU kernels and immediately reconcile any stuck encoding jobs"
+            title={`Live poll Kaggle ${computeShort} kernels and immediately reconcile any stuck encoding jobs`}
           >
             <Activity className="w-3.5 h-3.5 text-violet-400" />
             <span className="hidden sm:inline">
@@ -183,7 +184,7 @@ export function Navbar({
           type="button"
           onClick={onForceFlush}
           className="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
-          title="Immediately drain VM Remux slots and seal/dispatch staged GPU batches"
+          title={`Immediately drain VM Remux slots and seal/dispatch staged Kaggle ${computeShort} batches`}
         >
           <Layers className="w-3.5 h-3.5 text-indigo-400" />
           <span className="hidden sm:inline">

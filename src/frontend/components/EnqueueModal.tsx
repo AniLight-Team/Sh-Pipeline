@@ -393,7 +393,7 @@ export function EnqueueModal({ isOpen, onClose, onSuccess }: EnqueueModalProps) 
             Enqueue Anime Episodes
           </h3>
           <p className="text-xs text-[#817a70] mt-1">
-            Resolves Tsukihime & AnimeTosho releases, downloads same-group H.264 qualities, extracts 1080p subtitles to R2, and routes to VM Remux or Kaggle GPU.
+            Resolves Tsukihime & AnimeTosho releases, downloads same-group H.264 qualities, extracts 1080p subtitles to R2, and routes to VM Remux or Kaggle CPU (libx264).
           </p>
         </div>
 
@@ -511,7 +511,7 @@ export function EnqueueModal({ isOpen, onClose, onSuccess }: EnqueueModalProps) 
                     <span>{manualTorrentPreview.resolution}</span>
                     <span>· {manualTorrentPreview.videoCodec.toUpperCase()}</span>
                     <span className={manualTorrentPreview.expectedPipeline === "vm_remux" ? "text-[#52734c]" : "text-[#9a563b]"}>
-                      → {manualTorrentPreview.expectedPipeline === "vm_remux" ? "VM Remux" : "GPU Encode"}
+                      → {manualTorrentPreview.expectedPipeline === "vm_remux" ? "VM Remux" : "Kaggle CPU Encode"}
                     </span>
                     <span>· {formatBytesMb(manualTorrentPreview.totalsize)}</span>
                     <span>· {manualTorrentPreview.filecount} file{manualTorrentPreview.filecount === 1 ? "" : "s"}</span>
@@ -819,7 +819,7 @@ export function EnqueueModal({ isOpen, onClose, onSuccess }: EnqueueModalProps) 
               >
                 <div className="font-semibold text-xs">Both Pipelines (Auto)</div>
                 <div className="text-[11px] text-[#817a70]">
-                  H.264 -&gt; VM Remux · HEVC -&gt; GPU
+                  H.264 -&gt; VM Remux · HEVC -&gt; Kaggle CPU
                 </div>
               </button>
 
@@ -850,7 +850,7 @@ export function EnqueueModal({ isOpen, onClose, onSuccess }: EnqueueModalProps) 
                 }`}
               >
                 <div className="font-semibold text-xs">
-                  Pipeline 2 Only (Kaggle GPU)
+                  Pipeline 2 Only (Kaggle CPU)
                 </div>
                 <div className="text-[11px] text-[#817a70]">
                   Marks H.264 anime as Skipped

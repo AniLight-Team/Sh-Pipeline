@@ -36,6 +36,7 @@ export function Sidebar({
 }: SidebarProps) {
   const activeSlots = stats?.concurrency?.active ?? 0;
   const maxSlots = stats?.concurrency?.max ?? 2;
+  const computeShort = stats?.concurrency?.computeMode === "gpu" ? "GPU" : "CPU";
   const queuedCount =
     (stats?.queue?.queued ?? 0) +
     (stats?.queue?.downloading ?? 0) +
@@ -60,7 +61,7 @@ export function Sidebar({
     },
     {
       id: "batches",
-      label: "GPU Batches",
+      label: `Kaggle ${computeShort} Batches`,
       icon: Boxes,
       count: activeBatchCount > 0 ? activeBatchCount : null,
     },
@@ -191,7 +192,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenKaggleDetails}
-              title="Kaggle GPU Cluster"
+              title={`Kaggle ${computeShort} Cluster`}
               className={`w-full flex items-center transition-colors duration-150 cursor-pointer rounded-lg text-[#949bb0] hover:text-[#f3f4f8] hover:bg-[#151822] ${
                 collapsed
                   ? "h-10 justify-center px-0"

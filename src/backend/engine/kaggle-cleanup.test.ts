@@ -415,3 +415,106 @@ test("queued-stall cooldown prefers healthy accounts and clears on recovery", as
     }
   }
 });
+
+test("pushBatchGpuKernel in CPU mode disables GPU, omits machineShape, and fails fast on CPU session limits", async () => {
+  const vm = new VideoEncodingManager({
+    kaggleAccounts: [{ username: "cpu_user", key: "KGAT_cpu_token" }],
+    hfAccounts: [],
+  });
+
+  const manifest = [
+    {
+      jobId: 901,
+      filename: "input_901.mkv",
+      animeId: 100,
+      episodeNumber: 1,
+      tracks: [["sub", 0] as ["sub", number]],
+      hf: { owner: "org", bucket: "bkt", token: "hf_tok" },
+    },
+  ];
+
+  const pushPayloads: any[] = [];
+  const origFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      pushPayloads.push(payload);
+      return jsonResponse({ ref: "cpu_user/enc-batch-901", versionNumber: 1 });
+    }) as typeof fetch;
+
+    await vm.pushBatchGpuKernel(
+      "kira-batch-901-abcd1234",
+      "enc-batch-901-ef567890",
+      manifest,
+      "cpu_user",
+      "KGAT_cpu_token",
+      undefined,
+      "cpu",
+    );
+
+    assert.equal(pushPayloads.length, 1);
+    assert.equal(pushPayloads[0].enableGpu, false);
+    assert.equal("machineShape" in pushPayloads[0], false, "CPU push must omit machineShape");
+    assert.equal(String(pushPayloads[0].text).includes("libx264"), true);
+
+    // Now simulate Kaggle CPU concurrency error -> must fail fast after 1 attempt (not 6 retries)
+    let limitCalls = 0;
+    globalThis.fetch = (async () => {
+      limitCalls++;
+      return jsonResponse({
+        error: "Maximum batch CPU session count of 5 reached",
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        vm.pushBatchGpuKernel(
+          "kira-batch-901-abcd1234",
+          "enc-batch-901-limit",
+          manifest,
+          "cpu_user",
+          "KGAT_cpu_token",
+          undefined,
+          "cpu",
+        ),
+      /Maximum batch CPU session count of 5 reached/i,
+    );
+    assert.equal(limitCalls, 1, "must fail fast on Kaggle CPU session concurrency limit");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("selectAlternateKaggleAccount rotates across 4 accounts while excluding tried and stalled accounts", async () => {
+  const prevAccounts = process.env.KAGGLE_ACCOUNTS;
+  try {
+    process.env.KAGGLE_ACCOUNTS = JSON.stringify([
+      { username: "acct_1", key: "KGAT_1" },
+      { username: "acct_2", key: "KGAT_2" },
+      { username: "acct_3", key: "KGAT_3" },
+      { username: "acct_4", key: "KGAT_4" },
+    ]);
+
+    PipelineEngineService.markKaggleAccountQueueStalled("acct_2");
+    const firstAlt = await (PipelineEngineService as any).selectAlternateKaggleAccount(new Set(["acct_1"]));
+    assert.equal(firstAlt?.username, "acct_3");
+
+    const secondAlt = await (PipelineEngineService as any).selectAlternateKaggleAccount(
+      new Set(["acct_1", "acct_3"]),
+    );
+    assert.equal(secondAlt?.username, "acct_4");
+
+    const noneLeft = await (PipelineEngineService as any).selectAlternateKaggleAccount(
+      new Set(["acct_1", "acct_2", "acct_3", "acct_4"]),
+    );
+    assert.equal(noneLeft, null);
+  } finally {
+    PipelineEngineService.clearKaggleAccountQueueStall("acct_2");
+    if (prevAccounts === undefined) {
+      delete process.env.KAGGLE_ACCOUNTS;
+    } else {
+      process.env.KAGGLE_ACCOUNTS = prevAccounts;
+    }
+  }
+});

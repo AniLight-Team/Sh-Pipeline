@@ -20,6 +20,7 @@ import {
 
 interface JobDetailsModalProps {
   job: any | null;
+  computeMode?: "cpu" | "gpu";
   onClose: () => void;
   onUpdated?: (message?: string) => void;
 }
@@ -39,7 +40,9 @@ function parseTsukihimeTorrentIdInput(raw: string): number | null {
   return null;
 }
 
-export function JobDetailsModal({ job, onClose, onUpdated }: JobDetailsModalProps) {
+export function JobDetailsModal({ job, computeMode = "cpu", onClose, onUpdated }: JobDetailsModalProps) {
+  const isGpuMode = computeMode === "gpu";
+  const kaggleLabel = isGpuMode ? "Kaggle GPU" : "Kaggle CPU";
   useDialog(Boolean(job), onClose);
   const [copied, setCopied] = useState(false);
   const [copiedUrls, setCopiedUrls] = useState(false);
@@ -291,7 +294,9 @@ export function JobDetailsModal({ job, onClose, onUpdated }: JobDetailsModalProp
                   >
                     {processingMode === "vm_remux"
                       ? "VM Direct Remux (-c:v copy)"
-                      : "Kaggle GPU Encode"}
+                      : isGpuMode
+                        ? "Kaggle GPU Encode"
+                        : "Kaggle CPU Encode (libx264)"}
                   </span>
                 </>
               )}
@@ -341,10 +346,10 @@ export function JobDetailsModal({ job, onClose, onUpdated }: JobDetailsModalProp
               disabled={actionBusy !== null || cannotReprocess}
               onClick={() => runJobAction("force_gpu")}
               className="btn-secondary px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Route job to Kaggle Dual-T4 GPU batch transcoding"
+              title={isGpuMode ? "Route job to Kaggle Dual-T4 GPU batch transcoding" : "Route job to Kaggle CPU (libx264) batch transcoding"}
             >
               <Cpu className="w-3.5 h-3.5 text-[#9a563b]" />
-              <span>Route to GPU</span>
+              <span>Route to {kaggleLabel}</span>
             </button>
             {job.status === "completed" && (
               <button
@@ -424,7 +429,7 @@ export function JobDetailsModal({ job, onClose, onUpdated }: JobDetailsModalProp
                   {manualPreview.group?.name && <span className="text-[#9a563b]">[{manualPreview.group.name}]</span>}
                   <span>{manualPreview.resolution} · {String(manualPreview.videoCodec || "").toUpperCase()}</span>
                   <span className={manualPreview.expectedPipeline === "vm_remux" ? "text-[#52734c]" : "text-[#9a563b]"}>
-                    → {manualPreview.expectedPipeline === "vm_remux" ? "VM Remux" : "GPU Encode"}
+                    → {manualPreview.expectedPipeline === "vm_remux" ? "VM Remux" : `${kaggleLabel} Encode`}
                   </span>
                   {manualPreview.totalsize ? <span>· {(manualPreview.totalsize / (1024 * 1024)).toFixed(1)} MB</span> : null}
                   <span>· {manualPreview.seeders} seeds</span>
@@ -511,7 +516,7 @@ export function JobDetailsModal({ job, onClose, onUpdated }: JobDetailsModalProp
               <div className="pt-2 border-t border-[#e6e3db]">
                 <span className="text-[11px] text-[#817a70] block mb-1">
                   {jobKind === "quality_backfill"
-                    ? `Staged Source Input (${stagedQualityKeys.join(" · ")}) → Target GPU Outputs (${backfillTargetQualities.join(" · ") || "720p · 480p"})`
+                    ? `Staged Source Input (${stagedQualityKeys.join(" · ")}) → Target ${kaggleLabel} Outputs (${backfillTargetQualities.join(" · ") || "720p · 480p"})`
                     : `Same-Group Staged Quality Files (${stagedQualityKeys.join(" · ")})`}
                 </span>
                 <div className="space-y-1">

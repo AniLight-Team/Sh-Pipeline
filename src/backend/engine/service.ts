@@ -35,6 +35,8 @@ import {
   KIRA_VM_MAX_CONCURRENT_BATCHES,
   KIRA_VM_BATCH_MAX_ITEMS,
   KIRA_VM_BATCH_SAFE_MAX_BYTES,
+  KAGGLE_COMPUTE_MODE,
+  KAGGLE_CPU_X264_PRESET,
   KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
   KAGGLE_MAX_QUEUED_MINUTES,
   KAGGLE_QUEUED_STALL_COOLDOWN_MS,
@@ -88,6 +90,7 @@ let lastWatchdogTimestamp: string | null = new Date().toISOString();
 let lastQuickReconcileAt = 0;
 let lastKaggleCleanupSweepAt = Date.now();
 let lastStagedCleanupSweepAt = Date.now();
+const KAGGLE_MODE_LABEL = KAGGLE_COMPUTE_MODE === "cpu" ? "Kaggle CPU" : "Kaggle GPU";
 
 const KIRA_DATASET_SLUG_RE = /^kira-batch-(\d+)-[a-z0-9]{6,}$/i;
 const KIRA_KERNEL_SLUG_RE = /^enc-batch-(\d+)-[a-z0-9]{6,}$/i;
@@ -3007,7 +3010,7 @@ export class PipelineEngineService {
       if (activeGpuBatches.length >= maxConcurrentBatches) {
         log.info(
           "PipelineEngine",
-          `[Pipeline 2: Kaggle GPU] Cluster at full capacity (${activeGpuBatches.length}/${maxConcurrentBatches} active notebooks). Staged HEVC/AV1 episodes will seal as soon as a slot frees.`,
+          `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Cluster at full capacity (${activeGpuBatches.length}/${maxConcurrentBatches} active notebooks). Staged HEVC/AV1 episodes will seal as soon as a slot frees.`,
         );
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
@@ -3045,7 +3048,7 @@ export class PipelineEngineService {
         const waitMin = Math.ceil((eligibleAccounts[0].cooldownUntil - nowMs) / 60_000);
         log.warn(
           "PipelineEngine",
-          `[Pipeline 2: Kaggle GPU] All eligible Kaggle accounts are in queued-stall cooldown (${waitMin}m remaining). Keeping staged jobs safe until cooldown clears or new accounts are configured.`,
+          `[Pipeline 2: ${KAGGLE_MODE_LABEL}] All eligible Kaggle accounts are in queued-stall cooldown (${waitMin}m remaining). Keeping staged jobs safe until cooldown clears or new accounts are configured.`,
         );
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
@@ -3129,7 +3132,7 @@ export class PipelineEngineService {
 
       log.success(
         "PipelineEngine",
-        `[Pipeline 2: Kaggle GPU] Sealed Batch #${batch.id} [${effectiveReason}] -> @${selectedAccount.username} (Slot ${eligibleAccounts[0].activeCount + 1}/${KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT}): ${packedJobs.length} HEVC/AV1 job(s), ${(accBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`,
+        `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Sealed Batch #${batch.id} [${effectiveReason}] -> @${selectedAccount.username} (Slot ${eligibleAccounts[0].activeCount + 1}/${KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT}): ${packedJobs.length} HEVC/AV1 job(s), ${(accBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`,
       );
 
       return {
@@ -3750,13 +3753,23 @@ export class PipelineEngineService {
     return assigned || kaggleAccounts[0];
   }
 
-  private static async selectLeastLoadedKaggleAccount(excludeUsername?: string): Promise<KaggleAccount> {
+  private static async selectLeastLoadedKaggleAccount(
+    excludeUsernames?: string | string[] | Set<string>,
+  ): Promise<KaggleAccount> {
     const { kaggleAccounts } = loadAccountsFromEnv();
     if (kaggleAccounts.length === 0) {
       throw new Error("No Kaggle accounts available in KAGGLE_ACCOUNTS / KAGGLE_USERNAME");
     }
-    const filtered = excludeUsername
-      ? kaggleAccounts.filter((a) => a.username !== excludeUsername)
+    const excluded =
+      excludeUsernames instanceof Set
+        ? excludeUsernames
+        : Array.isArray(excludeUsernames)
+          ? new Set(excludeUsernames)
+          : excludeUsernames
+            ? new Set([excludeUsernames])
+            : new Set<string>();
+    const filtered = excluded.size > 0
+      ? kaggleAccounts.filter((a) => !excluded.has(a.username))
       : [...kaggleAccounts];
     const candidates = filtered.length > 0 ? filtered : [...kaggleAccounts];
 
@@ -3782,6 +3795,9 @@ export class PipelineEngineService {
 
     const nowMs = Date.now();
     candidates.sort((a, b) => {
+      const aFull = (usageMap[a.username] || 0) >= KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT ? 1 : 0;
+      const bFull = (usageMap[b.username] || 0) >= KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT ? 1 : 0;
+      if (aFull !== bFull) return aFull - bFull;
       const aStalled = (this.kaggleQueuedStallCooldownUntil.get(a.username) || 0) > nowMs ? 1 : 0;
       const bStalled = (this.kaggleQueuedStallCooldownUntil.get(b.username) || 0) > nowMs ? 1 : 0;
       if (aStalled !== bStalled) return aStalled - bStalled;
@@ -3790,11 +3806,19 @@ export class PipelineEngineService {
     return candidates[0];
   }
 
-  private static async selectAlternateKaggleAccount(excludeUsername: string) {
+  private static async selectAlternateKaggleAccount(
+    excludeUsernames: string | string[] | Set<string>,
+  ) {
     const { kaggleAccounts } = loadAccountsFromEnv();
-    const candidates = kaggleAccounts.filter((a) => a.username !== excludeUsername);
+    const excluded =
+      excludeUsernames instanceof Set
+        ? excludeUsernames
+        : Array.isArray(excludeUsernames)
+          ? new Set(excludeUsernames)
+          : new Set([excludeUsernames]);
+    const candidates = kaggleAccounts.filter((a) => !excluded.has(a.username));
     if (candidates.length === 0) return null;
-    return await this.selectLeastLoadedKaggleAccount(excludeUsername);
+    return await this.selectLeastLoadedKaggleAccount(excluded);
   }
 
   private static generateBatchDatasetSlug(batchId: number): string {
@@ -4009,7 +4033,7 @@ export class PipelineEngineService {
 
       log.info(
         "PipelineEngine",
-        `[Pipeline 2: Kaggle GPU] Batch #${batchId}: Uploading ${uploadItems.length} staged file(s) to Kaggle Dataset '${account.username}/${activeDatasetSlug}'...`,
+        `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Batch #${batchId}: Uploading ${uploadItems.length} staged file(s) to Kaggle Dataset '${account.username}/${activeDatasetSlug}'...`,
       );
 
       try {
@@ -4289,100 +4313,109 @@ export class PipelineEngineService {
           touchHeartbeat,
         );
       } catch (pushErr: any) {
-        const prevAccount = account;
-        const prevDatasetSlug = activeDatasetSlug;
-        const prevKernelSlug = activeKernelSlug;
+        const triedUsernames = new Set<string>([account.username]);
+        const failureSummary: string[] = [`@${account.username} (${pushErr?.message || pushErr})`];
+
+        const markIfSessionLimit = (uname: string, errObj: any) => {
+          const msg = String(errObj?.message || errObj || "");
+          if (/maximum batch (?:cpu|gpu) session count|concurrency limit|quota exceeded/i.test(msg)) {
+            this.markKaggleAccountQueueStalled(uname);
+          }
+        };
+
+        markIfSessionLimit(account.username, pushErr);
 
         // Immediately delete BOTH the failed/draft notebook and its dataset on the previous account
         // so we never leak 200 GB storage or duplicate datasets across account rotations!
         await this.cleanupKaggleBatchResources(
           videoManager,
-          prevAccount,
-          { kernelSlug: prevKernelSlug, datasetSlug: prevDatasetSlug },
-          `batch #${batchId} kernel push failed on @${prevAccount.username}`,
+          account,
+          { kernelSlug: activeKernelSlug, datasetSlug: activeDatasetSlug },
+          `batch #${batchId} kernel push failed on @${account.username}`,
         );
 
-        const altAccount = await this.selectAlternateKaggleAccount(prevAccount.username);
-        if (!altAccount || uploadItems.length === 0) {
+        let pushedOnAlternate = false;
+        const maxFallbackAccounts = 2;
+
+        for (let fallbackTry = 0; fallbackTry < maxFallbackAccounts && uploadItems.length > 0; fallbackTry++) {
+          const altAccount = await this.selectAlternateKaggleAccount(triedUsernames);
+          if (!altAccount) break;
+          triedUsernames.add(altAccount.username);
+
+          const altDatasetSlug = this.generateBatchDatasetSlug(batchId);
+          const altKernelSlug = this.generateBatchKernelSlug(batchId);
+          log.warn(
+            "PipelineEngine",
+            `Batch #${batchId}: Kernel push failed on previous account (${failureSummary[failureSummary.length - 1]}). Rotating to @${altAccount.username} (fallback ${fallbackTry + 1}/${maxFallbackAccounts}) with fresh slug '${altDatasetSlug}'...`,
+          );
+
+          let registeredAltSlug = altDatasetSlug;
           await db
             .update(schema.pipelineBatch)
             .set({
-              status: "waiting_dataset",
-              datasetSlug: null,
-              kernelSlug: null,
+              kaggleUsername: altAccount.username,
+              datasetSlug: altDatasetSlug,
+              kernelSlug: altKernelSlug,
+              status: "uploading",
               heartbeatAt: new Date(),
               updatedAt: new Date(),
             })
             .where(eq(schema.pipelineBatch.id, batchId));
-          throw pushErr;
+
+          try {
+            registeredAltSlug = await videoManager.uploadBatchDatasetRest(
+              uploadItems,
+              altDatasetSlug,
+              altAccount.username,
+              altAccount.key,
+              touchHeartbeat,
+            );
+            await db
+              .update(schema.pipelineBatch)
+              .set({
+                status: "waiting_dataset",
+                datasetSlug: registeredAltSlug,
+                heartbeatAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.pipelineBatch.id, batchId));
+
+            await videoManager.waitForDatasetReady(
+              registeredAltSlug,
+              altAccount.username,
+              altAccount.key,
+              720,
+              touchHeartbeat,
+            );
+
+            await videoManager.pushBatchGpuKernel(
+              registeredAltSlug,
+              altKernelSlug,
+              manifestItems,
+              altAccount.username,
+              altAccount.key,
+              touchHeartbeat,
+            );
+
+            account = altAccount;
+            activeDatasetSlug = registeredAltSlug;
+            activeKernelSlug = altKernelSlug;
+            pushedOnAlternate = true;
+            break;
+          } catch (altErr: any) {
+            markIfSessionLimit(altAccount.username, altErr);
+            failureSummary.push(`@${altAccount.username} (${altErr?.message || altErr})`);
+            // Clean up the fallback account's dataset & notebook too so retries start completely clean!
+            await this.cleanupKaggleBatchResources(
+              videoManager,
+              altAccount,
+              { kernelSlug: altKernelSlug, datasetSlug: registeredAltSlug },
+              `batch #${batchId} fallback kernel push failed on @${altAccount.username}`,
+            );
+          }
         }
 
-        const altDatasetSlug = this.generateBatchDatasetSlug(batchId);
-        const altKernelSlug = this.generateBatchKernelSlug(batchId);
-        log.warn(
-          "PipelineEngine",
-          `Batch #${batchId}: Kernel push failed on @${prevAccount.username} (${pushErr?.message || pushErr}). Cleaned up old dataset/notebook and rotating to @${altAccount.username} with fresh slug '${altDatasetSlug}'...`,
-        );
-
-        let registeredAltSlug = altDatasetSlug;
-        await db
-          .update(schema.pipelineBatch)
-          .set({
-            kaggleUsername: altAccount.username,
-            datasetSlug: altDatasetSlug,
-            kernelSlug: altKernelSlug,
-            status: "uploading",
-            heartbeatAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.pipelineBatch.id, batchId));
-
-        try {
-          registeredAltSlug = await videoManager.uploadBatchDatasetRest(
-            uploadItems,
-            altDatasetSlug,
-            altAccount.username,
-            altAccount.key,
-            touchHeartbeat,
-          );
-          await db
-            .update(schema.pipelineBatch)
-            .set({
-              status: "waiting_dataset",
-              datasetSlug: registeredAltSlug,
-              heartbeatAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.pipelineBatch.id, batchId));
-
-          await videoManager.waitForDatasetReady(
-            registeredAltSlug,
-            altAccount.username,
-            altAccount.key,
-            720,
-            touchHeartbeat,
-          );
-
-          await videoManager.pushBatchGpuKernel(
-            registeredAltSlug,
-            altKernelSlug,
-            manifestItems,
-            altAccount.username,
-            altAccount.key,
-            touchHeartbeat,
-          );
-
-          account = altAccount;
-          activeDatasetSlug = registeredAltSlug;
-          activeKernelSlug = altKernelSlug;
-        } catch (altErr: any) {
-          // Clean up the fallback account's dataset & notebook too so retries start completely clean!
-          await this.cleanupKaggleBatchResources(
-            videoManager,
-            altAccount,
-            { kernelSlug: altKernelSlug, datasetSlug: registeredAltSlug },
-            `batch #${batchId} fallback kernel push failed on @${altAccount.username}`,
-          );
+        if (!pushedOnAlternate) {
           await db
             .update(schema.pipelineBatch)
             .set({
@@ -4394,9 +4427,7 @@ export class PipelineEngineService {
             })
             .where(eq(schema.pipelineBatch.id, batchId));
 
-          throw new Error(
-            `Kernel push failed on @${prevAccount.username} (${pushErr?.message || pushErr}) and fallback @${altAccount.username} (${altErr?.message || altErr})`,
-          );
+          throw new Error(`Kernel push failed across Kaggle accounts: ${failureSummary.join("; ")}`);
         }
       }
 
@@ -4616,19 +4647,21 @@ export class PipelineEngineService {
       );
       if (jobOutputs.length === 0 || missingExpectedBackfill) {
         const failErr = failedJobMap.get(job.id) || "No encoded output records produced by kernel";
-        const canReStage = job.attempt < MAX_JOB_ATTEMPTS && this.hasValidStagedFiles(job);
+        const isDeferredByBudget = /Deferred to next CPU batch/i.test(failErr);
+        const canReStage = (isDeferredByBudget || job.attempt < MAX_JOB_ATTEMPTS) && this.hasValidStagedFiles(job);
 
         if (canReStage) {
+          const nextAttempt = isDeferredByBudget ? job.attempt : job.attempt + 1;
           log.warn(
             "PipelineEngine",
-            `Job #${job.id} failed in Batch #${batchId} (${failErr}); returning to 'staged' for retry (attempt ${job.attempt + 1}/${MAX_JOB_ATTEMPTS}).`,
+            `Job #${job.id} ${isDeferredByBudget ? "deferred" : "failed"} in Batch #${batchId} (${failErr}); returning to 'staged' for retry (attempt ${nextAttempt}/${MAX_JOB_ATTEMPTS}${isDeferredByBudget ? ", attempt preserved" : ""}).`,
           );
           await db
             .update(schema.pipelineJob)
             .set({
               status: "staged",
               batchId: null,
-              attempt: job.attempt + 1,
+              attempt: nextAttempt,
               lastError: failErr,
               heartbeatAt: new Date(),
               updatedAt: new Date(),
@@ -4672,7 +4705,7 @@ export class PipelineEngineService {
 
     log.success(
       "PipelineEngine",
-      `[Pipeline 2: Kaggle GPU] Batch #${batchId} completed on Kaggle (@${account.username})! Slot is now free.`,
+      `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Batch #${batchId} completed on Kaggle (@${account.username})! Slot is now free.`,
     );
   }
 
@@ -4697,7 +4730,13 @@ export class PipelineEngineService {
       Boolean(batch.kaggleUsername && !configuredAccount) ||
       errorMsg.includes("account_rotated") ||
       errorMsg.includes("removed from KAGGLE_ACCOUNTS");
-    const preserveJobAttempts = Boolean(options.preserveJobAttempts || isAccountRotation);
+    const isTransientKaggleInfraError =
+      /maximum batch (?:cpu|gpu) session count|concurrency limit|stuck in 'queued'|rate limit|http 429|temporarily unavailable|dataset upload interrupted|fetch failed|econnreset|etimedout/i.test(
+        errorMsg,
+      );
+    const preserveJobAttempts = Boolean(
+      options.preserveJobAttempts || isAccountRotation || isTransientKaggleInfraError,
+    );
 
     if (!this.isBatchVmRemux(batch)) {
       if (configuredAccount) {
@@ -5886,12 +5925,14 @@ export class PipelineEngineService {
       await this.waitBatchDatasetReady(batchId);
       await this.pushBatchKernel(batchId);
 
+      const isCpuMode = KAGGLE_COMPUTE_MODE === "cpu";
+      const maxRuntimeMs = isCpuMode ? 10.5 * 3600 * 1000 : 6 * 3600 * 1000;
       const kernelStartTime = Date.now();
       let hasEnteredRunning = false;
       let consecutiveQueuedPolls = 0;
       const pollIntervalSec = 75;
       const maxQueuedPolls = Math.max(4, Math.ceil((KAGGLE_MAX_QUEUED_MINUTES * 60) / pollIntervalSec));
-      while (Date.now() - kernelStartTime < 6 * 3600 * 1000) {
+      while (Date.now() - kernelStartTime < maxRuntimeMs) {
         // Gentle 75s kernel status polling interval to prevent Kaggle HTTP 429 rate limits
         await new Promise((r) => setTimeout(r, pollIntervalSec * 1000));
         const progress = await this.checkBatchKernelProgress(batchId);
@@ -5910,7 +5951,9 @@ export class PipelineEngineService {
           consecutiveQueuedPolls++;
           if (consecutiveQueuedPolls >= maxQueuedPolls) {
             const queuedMinutes = Math.round((consecutiveQueuedPolls * pollIntervalSec) / 60);
-            const stalledMsg = `Kaggle GPU kernel stuck in 'queued' on @${progress.kaggleUsername || "unknown"} for ${queuedMinutes}m (likely weekly GPU quota exhausted or Kaggle scheduler stall)`;
+            const stalledMsg = isCpuMode
+              ? `Kaggle CPU kernel stuck in 'queued' on @${progress.kaggleUsername || "unknown"} for ${queuedMinutes}m (Kaggle CPU scheduler stall or account session lock)`
+              : `Kaggle GPU kernel stuck in 'queued' on @${progress.kaggleUsername || "unknown"} for ${queuedMinutes}m (likely weekly GPU quota exhausted or Kaggle scheduler stall)`;
             this.markKaggleAccountQueueStalled(progress.kaggleUsername || null);
             await this.handleBatchFailure(batchId, stalledMsg, { preserveJobAttempts: true });
             throw new Error(stalledMsg);
@@ -5920,9 +5963,19 @@ export class PipelineEngineService {
           consecutiveQueuedPolls = 0;
         }
       }
-      throw new Error("Kaggle kernel timed out after 6 hours");
+      throw new Error(`Kaggle ${isCpuMode ? "CPU" : "GPU"} kernel timed out after ${isCpuMode ? "10.5" : "6"} hours`);
     } catch (err: any) {
       await this.handleBatchFailure(batchId, err?.message || String(err));
+      // Best-effort auto-retry dispatch onto another eligible Kaggle account when running outside Inngest
+      setImmediate(() => {
+        this.sealAvailableBatches({ forceFlush: false, triggerReason: "direct_failure_retry" })
+          .then((nextIds) => {
+            for (const nextId of nextIds) {
+              this.executeBatch(nextId).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      });
       throw err;
     }
   }
@@ -6175,7 +6228,10 @@ export class PipelineEngineService {
         activeTasks,
         maxTasks: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
         isBusy: activeTasks >= KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
-        slots: [activeTasks >= 1, activeTasks >= 2] as [boolean, boolean],
+        slots: Array.from(
+          { length: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT },
+          (_, idx) => activeTasks >= idx + 1,
+        ),
       };
     });
 
@@ -6192,6 +6248,8 @@ export class PipelineEngineService {
         max: maxConcurrentBatches,
         accountsCount: kaggleAccounts.length,
         maxPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+        computeMode: KAGGLE_COMPUTE_MODE,
+        x264Preset: KAGGLE_CPU_X264_PRESET,
         vmActive: Math.min(KIRA_VM_MAX_CONCURRENT_BATCHES, vmActiveCount),
         vmMax: KIRA_VM_MAX_CONCURRENT_BATCHES,
         discoveryConcurrency: KIRA_DISCOVERY_CONCURRENCY,
@@ -6213,6 +6271,7 @@ export class PipelineEngineService {
         stagedBytes: effectiveStagedBytes,
         stagedCount: windowStats.stagedCount,
         maxBatchItems: KIRA_BATCH_MAX_ITEMS,
+        maxBatchBytes: KIRA_BATCH_SAFE_MAX_BYTES,
         maxStagingBytes: KIRA_MAX_STAGING_BYTES,
         minFreeBytes: KIRA_MIN_FREE_SSD_BYTES,
         stagingDir: getKiraStagingDir(),
@@ -6232,6 +6291,7 @@ export class PipelineEngineService {
         uptimeSeconds: Math.floor(process.uptime()),
         lastWatchdogRun: lastWatchdogTimestamp,
         executionPolicy: policy,
+        kaggleComputeMode: KAGGLE_COMPUTE_MODE,
       },
     };
   }

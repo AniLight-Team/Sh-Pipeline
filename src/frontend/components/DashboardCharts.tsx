@@ -61,10 +61,18 @@ export function DashboardCharts({
     paused: 0,
     total: 0,
   };
+  const computeMode = stats?.concurrency?.computeMode ?? "cpu";
+  const isGpuMode = computeMode === "gpu";
+  const kaggleShort = isGpuMode ? "GPU" : "CPU";
+  const kaggleLabel = isGpuMode ? "Kaggle GPU" : "Kaggle CPU";
+  const kaggleEngineDesc = isGpuMode
+    ? "T4 NVENC"
+    : `CPU libx264 (${stats?.concurrency?.x264Preset || "faster"})`;
   const storage = stats?.storage || {
     stagedBytes: 0,
     stagedCount: 0,
-    maxBatchItems: 10,
+    maxBatchItems: isGpuMode ? 10 : 4,
+    maxBatchBytes: (isGpuMode ? 10 : 6) * 1024 * 1024 * 1024,
     maxStagingBytes: 56 * 1024 * 1024 * 1024,
     minFreeBytes: 12_000_000_000,
     stagingDir: "/srv/torrents/complete/.kira-staging",
@@ -72,9 +80,9 @@ export function DashboardCharts({
   };
   const concurrency = stats?.concurrency || {
     active: 0,
-    max: 2,
+    max: isGpuMode ? 2 : 3,
     accountsCount: 1,
-    maxPerAccount: 2,
+    maxPerAccount: isGpuMode ? 2 : 3,
     vmActive: 0,
     vmMax: 2,
   };
@@ -86,7 +94,8 @@ export function DashboardCharts({
     Math.round((storage.stagedBytes / Math.max(1, storage.maxStagingBytes)) * 100),
   );
 
-  const batchSafeMaxBytes = 10 * 1024 * 1024 * 1024;
+  const batchSafeMaxBytes = storage.maxBatchBytes || (isGpuMode ? 10 : 6) * 1024 * 1024 * 1024;
+  const batchSafeMaxGb = (batchSafeMaxBytes / (1024 * 1024 * 1024)).toFixed(2);
   const batchCountPct = Math.min(
     100,
     Math.round((storage.stagedCount / Math.max(1, storage.maxBatchItems)) * 100),
@@ -125,15 +134,15 @@ export function DashboardCharts({
     {
       key: "staged",
       label: "Staged on Local SSD",
-      sublabel: `${storage.stagingDir} · ${queue.stagedRemux ?? 0} VM Remux / ${queue.stagedGpu ?? 0} GPU`,
+      sublabel: `${storage.stagingDir} · ${queue.stagedRemux ?? 0} VM Remux / ${queue.stagedGpu ?? 0} ${kaggleShort}`,
       count: queue.staged,
       barColor: "bg-indigo-400",
       textColor: "text-indigo-300",
     },
     {
       key: "encoding",
-      label: "VM Direct Remux / Kaggle GPU",
-      sublabel: "H.264 direct MP4 remux (-c:v copy, 2 slots) · HEVC/AV1 GPU encode",
+      label: `VM Direct Remux / ${kaggleLabel}`,
+      sublabel: `H.264 direct MP4 remux (-c:v copy, 2 slots) · HEVC/AV1 ${kaggleShort} encode`,
       count: queue.encoding,
       barColor: "bg-violet-400",
       textColor: "text-violet-300",
@@ -193,9 +202,9 @@ export function DashboardCharts({
     },
     {
       index: "04",
-      title: "VM Remux / Kaggle GPU",
-      detail: "H.264 -> VM 2-slot · HEVC -> GPU",
-      metric: `VM ${concurrency.vmActive || 0}/${concurrency.vmMax || 2} · GPU ${concurrency.active}/${concurrency.max}`,
+      title: `VM Remux / ${kaggleLabel}`,
+      detail: `H.264 -> VM 2-slot · HEVC -> ${kaggleShort}`,
+      metric: `VM ${concurrency.vmActive || 0}/${concurrency.vmMax || 2} · ${kaggleShort} ${concurrency.active}/${concurrency.max}`,
       filterKey: "encoding",
     },
     {
@@ -234,8 +243,8 @@ export function DashboardCharts({
               {currentPolicy === "vm_remux_only"
                 ? "Strictly runs Pipeline 1 (8-bit H.264 VM Direct Remux, 2 at a time). Non-compatible HEVC/AV1 anime episodes are automatically marked as Skipped."
                 : currentPolicy === "kaggle_gpu_only"
-                  ? "Strictly runs Pipeline 2 (Kaggle Dual-T4 GPU NVENC). Pipeline 1 (H.264) anime episodes are automatically marked as Skipped."
-                  : "Runs Pipeline 1 (VM Direct Remux, 2 slots) for H.264 releases and falls back to Pipeline 2 (Kaggle GPU) only when HEVC/AV1 is required."}
+                  ? `Strictly runs Pipeline 2 (${kaggleLabel} · ${kaggleEngineDesc}). Pipeline 1 (H.264) anime episodes are automatically marked as Skipped.`
+                  : `Runs Pipeline 1 (VM Direct Remux, 2 slots) for H.264 releases and falls back to Pipeline 2 (${kaggleLabel}) only when HEVC/AV1 is required.`}
             </p>
           </div>
         </div>
@@ -273,7 +282,7 @@ export function DashboardCharts({
                   : "text-[#949bb0] hover:text-white"
               }`}
             >
-              Pipeline 2 Only (GPU)
+              Pipeline 2 Only ({kaggleShort})
             </button>
           </div>
 
@@ -377,12 +386,12 @@ export function DashboardCharts({
                 {concurrency.active} / {concurrency.max}
               </span>
               <span className="text-xs font-mono tabular-nums text-[#949bb0]">
-                GPU · VM {concurrency.vmActive || 0}/{concurrency.vmMax || 2}
+                {kaggleShort} · VM {concurrency.vmActive || 0}/{concurrency.vmMax || 2}
               </span>
             </div>
           </div>
           <div className="mt-4 pt-3 border-t border-[#1e2230] flex items-center justify-between gap-3 text-xs font-mono tabular-nums text-[#636b82]">
-            <span className="truncate">VM 2-Slot + T4 NVENC ({gpuLoadPercent}%)</span>
+            <span className="truncate">VM 2-Slot + {kaggleEngineDesc} ({gpuLoadPercent}%)</span>
             {onSyncEncoding ? (
               <button
                 type="button"
@@ -421,7 +430,7 @@ export function DashboardCharts({
           </div>
           <div className="mt-4 pt-3 border-t border-[#1e2230] flex items-center justify-between gap-3 text-xs">
             <span className="text-[#636b82] font-mono tabular-nums truncate">
-              {queue.stagedRemux ?? 0} H.264 VM · {queue.stagedGpu ?? 0} HEVC GPU
+              {queue.stagedRemux ?? 0} H.264 VM · {queue.stagedGpu ?? 0} HEVC {kaggleShort}
             </span>
             {storage.stagedCount > 0 && onForceFlush ? (
               <button
@@ -452,7 +461,7 @@ export function DashboardCharts({
               Autonomous Pipeline Execution Flow
             </h2>
             <span className="text-xs text-[#636b82]">
-              · Minimal Re-Encoding Architecture (H.264 Same-Group Direct Remux + HEVC/AV1 GPU Fallback)
+              · Minimal Re-Encoding Architecture (H.264 Same-Group Direct Remux + HEVC/AV1 {kaggleLabel} Fallback)
             </span>
           </div>
           <span className="text-[11px] font-mono tabular-nums text-[#949bb0]">
@@ -501,7 +510,7 @@ export function DashboardCharts({
                   Pipeline Stage Distribution
                 </h2>
                 <p className="text-xs text-[#636b82] mt-0.5">
-                  Real-time job allocation across torrent discovery, 56 GB SSD staging, VM Direct Remux, and Kaggle GPU
+                  Real-time job allocation across torrent discovery, 56 GB SSD staging, VM Direct Remux, and {kaggleLabel}
                 </p>
               </div>
               <span className="font-mono text-xs tabular-nums text-[#949bb0] shrink-0">
@@ -594,7 +603,7 @@ export function DashboardCharts({
               <div className="flex items-center justify-between text-xs mb-1.5">
                 <span className="text-[#949bb0] font-medium">Batch Volume Trigger</span>
                 <span className="font-mono tabular-nums text-[#f3f4f8]">
-                  {stagedGb} / 10.00 GB ({batchBytesPct}%)
+                  {stagedGb} / {batchSafeMaxGb} GB ({batchBytesPct}%)
                 </span>
               </div>
               <div className="h-1.5 w-full bg-[#151822] rounded-full overflow-hidden">
@@ -617,7 +626,7 @@ export function DashboardCharts({
                   Active Batch Execution
                 </h2>
                 <p className="text-xs text-[#636b82] mt-0.5">
-                  VM Direct Remux (-c:v copy) & Kaggle Dual-T4 GPU
+                  VM Direct Remux (-c:v copy) & {kaggleLabel} ({kaggleEngineDesc})
                 </p>
               </div>
               <button
@@ -667,11 +676,11 @@ export function DashboardCharts({
                     <div className="text-xs font-medium text-[#f3f4f8] flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                       <span>
-                        VM Remux & {concurrency.max} GPU Slots Ready
+                        VM Remux & {concurrency.max} {kaggleShort} Slots Ready
                       </span>
                     </div>
                     <p className="text-[11px] text-[#636b82] mt-0.5">
-                      H.264 releases remux immediately on VM; HEVC/AV1 releases dispatch to Kaggle GPU.
+                      H.264 releases remux immediately on VM; HEVC/AV1 releases dispatch to {kaggleLabel}.
                     </p>
                   </div>
                   <button

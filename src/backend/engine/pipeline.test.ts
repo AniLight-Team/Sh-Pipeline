@@ -92,6 +92,115 @@ test("VideoEncodingManager.generateBatchGpuKernelScript configures all three def
   assert.equal(script.includes('primary_files["480p"]'), true);
 });
 
+test("VideoEncodingManager.generateBatchCpuKernelScript uses anime-tuned libx264 without GPU assertions", () => {
+  const vm = new VideoEncodingManager();
+  const script = vm.generateBatchCpuKernelScript(
+    [
+      {
+        jobId: 108,
+        filename: "input_108.mkv",
+        animeId: 500,
+        episodeNumber: 3,
+        tracks: [["sub", 0], ["dub", 1]],
+        hf: { owner: "test-org", bucket: "test-bucket", token: "hf_test" },
+      },
+    ],
+    "faster",
+  );
+
+  // Must verify libx264 & CPU cores and must NOT invoke NVIDIA GPU / h264_nvenc
+  assert.equal(script.includes('"libx264"'), true);
+  assert.equal(script.includes("nvidia-smi"), false);
+  assert.equal(script.includes('"-c:v", "h264_nvenc"'), false);
+
+  // Verify anime-tuned x264 parameters beating Turing NVENC p4
+  assert.equal(script.includes("subme=6:aq-mode=3:aq-strength=0.85:deblock=1,1:psy-rd=0.6,0.0:"), true);
+  assert.equal(script.includes("bframes=4:b-pyramid=normal:b-adapt=1:rc-lookahead=30:"), true);
+  assert.equal(script.includes('scale_flags = "bicubic+accurate_rnd"'), true);
+  assert.equal(script.includes("CPU_SOFT_BUDGET_SECONDS = 10 * 3600"), true);
+  assert.equal(script.includes("Deferred to next CPU batch"), true);
+
+  // Verify AniLight watermarks and 3-tier fallback
+  assert.equal(script.includes('generate_watermark_png(wm_1080_png, "AniLight"'), true);
+  assert.equal(script.includes('generate_watermark_png(wm_720_png, "AniLight"'), true);
+  assert.equal(script.includes('generate_watermark_png(wm_480_png, "AniLight"'), true);
+  assert.equal(script.includes('"-preset", "veryfast"'), true);
+  assert.equal(script.includes('"encoder": "libx264_cpu"'), true);
+});
+
+test("CPU kernel encodes anime-tuned libx264 across multi-output, sequential, and safe fallback tiers", { skip: !process.env.KIRA_TEST_PYTHON }, async () => {
+  const script = new VideoEncodingManager().generateBatchCpuKernelScript(
+    [
+      {
+        jobId: 52,
+        filename: "input_52.mkv",
+        animeId: 202,
+        episodeNumber: 7,
+        tracks: [["sub", 0]],
+        hf: { owner: "anilight", bucket: "streams", token: "hf_test" },
+        outputQualities: ["480p"],
+      },
+    ],
+    "faster",
+  );
+  const harness = String.raw`
+import ast, base64, hashlib, json, os, shutil, sys, tempfile, time, uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+script = sys.stdin.buffer.read().decode("utf-8")
+tree = ast.parse(script)
+nodes = [node for node in tree.body if
+    (isinstance(node, ast.FunctionDef) and node.name in ("resolve_input_file", "transcode_episode_on_cpu")) or
+    (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "manifest" for t in node.targets))]
+exec(compile(ast.Module(body=nodes, type_ignores=[]), "cpu_kernel.py", "exec"))
+
+uploaded = []
+upload_queue = SimpleNamespace(put=uploaded.append)
+probe_input_video = lambda _: (1920, 1080, "24000/1001", "hevc", "yuv420p10le")
+wm_1080_png, wm_720_png, wm_480_png = "1080.png", "720.png", "480.png"
+has_fdk_aac = has_libdav1d = has_fps_mode = True
+selected_preset, cpu_count = "faster", 4
+
+def run_case(base, item, expected, fail_tier=0):
+    global BASE_WORK_DIR, subprocess, input_file_map, all_video_files
+    BASE_WORK_DIR = base
+    source = str(Path(base) / item["filename"])
+    Path(source).touch()
+    input_file_map, all_video_files = {item["filename"]: source}, [source]
+    commands = []
+    def fake_run(command, **_):
+        outputs = [arg for i, arg in enumerate(command) if command[i-1] != "-i" and arg.startswith(base)]
+        if "libx264" in command:
+            assert source in command
+            encoded = [Path(arg).stem.split("_")[-1] for arg in outputs]
+            assert all(q in expected for q in encoded), encoded
+            commands.append((encoded, "-x264-params" in command))
+            if fail_tier >= 1 and len(encoded) > 1:
+                return SimpleNamespace(returncode=1)
+            if fail_tier >= 2 and "-x264-params" in command:
+                return SimpleNamespace(returncode=1)
+        for output in outputs:
+            Path(output).write_bytes(b"x" * 10240)
+        return SimpleNamespace(returncode=0)
+    subprocess = SimpleNamespace(run=fake_run, DEVNULL=object())
+    transcode_episode_on_cpu(item)
+    result = uploaded.pop()
+    assert result["job_id"] == item["jobId"]
+    assert [(r["type"], r["quality"]) for r in result["records"]] == [(t, q) for t, _ in item["tracks"] for q in expected]
+    assert all(r["metadata"]["encoder"] == "libx264_cpu" for r in result["records"])
+    assert len(commands) > 0
+
+with tempfile.TemporaryDirectory() as base:
+    item = manifest[0]
+    run_case(base, item, ["480p"])
+    run_case(base, dict(item, jobId=53, outputQualities=["720p", "480p"]), ["720p", "480p"])
+    run_case(base, dict(item, jobId=54, outputQualities=["720p", "480p"]), ["720p", "480p"], fail_tier=1)
+    run_case(base, dict(item, jobId=55, outputQualities=None, tracks=[["sub", 0], ["dub", 1]]), ["1080p", "720p", "480p"], fail_tier=2)
+`;
+  await runUploadProcess(process.env.KIRA_TEST_PYTHON!, ["-c", harness], { input: script });
+});
+
 test("GPU kernel encodes and queues only requested lower qualities from the staged MP4", { skip: !process.env.KIRA_TEST_PYTHON }, async () => {
   const script = new VideoEncodingManager().generateBatchGpuKernelScript([
     { jobId: 42, filename: "input_42.mp4", animeId: 101, episodeNumber: 5,

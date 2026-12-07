@@ -15,8 +15,13 @@ export function KaggleAccountsModal({ isOpen, onClose, stats }: KaggleAccountsMo
 
   const accounts = stats?.accounts?.kaggle || [];
   const activeBatches = stats?.activeBatches || [];
-  const totalSlots = stats?.concurrency?.max || Math.max(2, accounts.length * 2);
+  const computeMode = stats?.concurrency?.computeMode ?? "cpu";
+  const isGpuMode = computeMode === "gpu";
+  const x264Preset = stats?.concurrency?.x264Preset || "faster";
+  const maxPerAccount = stats?.concurrency?.maxPerAccount || accounts[0]?.maxTasks || (isGpuMode ? 2 : 3);
+  const totalSlots = stats?.concurrency?.max || Math.max(2, accounts.length * maxPerAccount);
   const activeSlots = stats?.concurrency?.active || 0;
+  const computeDesc = isGpuMode ? "T4×2 GPU" : `CPU libx264 (${x264Preset})`;
 
   return (
     <div
@@ -33,10 +38,10 @@ export function KaggleAccountsModal({ isOpen, onClose, stats }: KaggleAccountsMo
             </div>
             <div>
               <h3 id="kaggle-modal-title" className="text-base font-bold text-[#302e2a]">
-                Kaggle GPU Cluster & Account Pool
+                Kaggle {isGpuMode ? "GPU" : "CPU"} Cluster & Account Pool
               </h3>
               <p className="text-xs text-[#817a70] mt-0.5">
-                {accounts.length} configured {accounts.length === 1 ? "account" : "accounts"} · 2 concurrent T4×2 GPU notebook slots per account ({totalSlots} total slots)
+                {accounts.length} configured {accounts.length === 1 ? "account" : "accounts"} · {maxPerAccount} concurrent {computeDesc} notebook slots per account ({totalSlots} total slots)
               </p>
             </div>
           </div>
@@ -54,7 +59,9 @@ export function KaggleAccountsModal({ isOpen, onClose, stats }: KaggleAccountsMo
         {/* Cluster Summary Bar */}
         <div className="my-4 p-4 rounded-lg bg-[#f5f3ed] border border-[#e6e3db] flex items-center justify-between">
           <div>
-            <div className="text-xs text-[#716c63]">Active Concurrent GPU Sessions</div>
+            <div className="text-xs text-[#716c63]">
+              Active Concurrent {isGpuMode ? "GPU" : "CPU"} Sessions
+            </div>
             <div className="text-xl font-bold font-mono tabular-nums text-[#302e2a] mt-0.5">
               {activeSlots}{" "}
               <span className="text-xs text-[#817a70] font-normal">/ {totalSlots} max slots</span>
@@ -84,6 +91,13 @@ export function KaggleAccountsModal({ isOpen, onClose, stats }: KaggleAccountsMo
           ) : (
             accounts.map((acc, idx) => {
               const accountBatches = activeBatches.filter((b) => b.kaggleUsername === acc.username);
+              const slotCount = Math.max(1, acc.maxTasks || maxPerAccount);
+              const slotGridClass =
+                slotCount >= 4
+                  ? "grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+                  : slotCount === 3
+                    ? "grid grid-cols-3 gap-2.5"
+                    : "grid grid-cols-2 gap-2.5";
 
               return (
                 <div
@@ -96,13 +110,13 @@ export function KaggleAccountsModal({ isOpen, onClose, stats }: KaggleAccountsMo
                       <span className="text-[#817a70]">· Account #{idx + 1}</span>
                     </div>
                     <span className="text-xs font-mono tabular-nums text-[#716c63]">
-                      {acc.activeTasks} / 2 slots active
+                      {acc.activeTasks} / {slotCount} slots active
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {[0, 1].map((slotIdx) => {
-                      const isOccupied = Boolean(acc.slots?.[slotIdx]);
+                  <div className={slotGridClass}>
+                    {Array.from({ length: slotCount }, (_, slotIdx) => {
+                      const isOccupied = Boolean(acc.slots?.[slotIdx] ?? acc.activeTasks >= slotIdx + 1);
                       return (
                         <div
                           key={slotIdx}

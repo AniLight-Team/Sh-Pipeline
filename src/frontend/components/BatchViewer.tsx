@@ -34,14 +34,25 @@ interface Batch {
 interface BatchViewerProps {
   onForceFlush?: () => void;
   stagedCount?: number;
+  computeMode?: "cpu" | "gpu";
+  maxBatchItems?: number;
+  maxBatchBytes?: number;
   onNotice?: (msg: string) => void;
 }
 
 export function BatchViewer({
   onForceFlush,
   stagedCount = 0,
+  computeMode = "cpu",
+  maxBatchItems,
+  maxBatchBytes,
   onNotice,
 }: BatchViewerProps) {
+  const isGpuMode = computeMode === "gpu";
+  const effectiveMaxItems = maxBatchItems ?? (isGpuMode ? 10 : 4);
+  const effectiveMaxGb = Math.round((maxBatchBytes ?? (isGpuMode ? 10 : 6) * 1024 ** 3) / 1024 ** 3);
+  const kaggleShort = isGpuMode ? "GPU" : "CPU";
+  const kaggleDesc = isGpuMode ? "Kaggle Dual-T4 GPU" : "Kaggle CPU · Anime-Tuned libx264";
   const [batches, setBatches] = useState<Batch[]>([]);
   const [loading, setLoading] = useState(false);
   const [executingId, setExecutingId] = useState<number | null>(null);
@@ -217,14 +228,14 @@ export function BatchViewer({
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-[#302e2a]">
-              Pipeline 2 GPU Batch Executions (Kaggle Dual-T4 GPU · 429 Rate-Limit Protected)
+              Pipeline 2 {kaggleShort} Batch Executions ({kaggleDesc} · 429 Rate-Limit Protected)
             </h2>
             <span className="text-xs font-mono tabular-nums text-[#817a70]">
               · {filteredBatches.length} {filteredBatches.length === 1 ? "batch" : "batches"}
             </span>
           </div>
           <p className="text-xs text-[#817a70] mt-0.5">
-            Pipeline 1 (H.264) streams 2 jobs at a time directly on the VM (-c:v copy, no batching) · Pipeline 2 (HEVC/AV1) batches up to 10 episodes on Kaggle GPU
+            Pipeline 1 (H.264) streams 2 jobs at a time directly on the VM (-c:v copy, no batching) · Pipeline 2 (HEVC/AV1) batches up to {effectiveMaxItems} episodes ({effectiveMaxGb} GB) on Kaggle {kaggleShort}
           </p>
         </div>
 
@@ -262,7 +273,7 @@ export function BatchViewer({
                   : "text-[#716c63] hover:text-[#302e2a]"
               }`}
             >
-              Kaggle GPU
+              Kaggle {kaggleShort}
             </button>
           </div>
 
@@ -273,7 +284,7 @@ export function BatchViewer({
               className="btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
             >
               <Layers className="w-3.5 h-3.5 text-[#9a563b]" />
-              <span>Drain VM Slots & Seal GPU ({stagedCount})</span>
+              <span>Drain VM Slots & Seal {kaggleShort} ({stagedCount})</span>
             </button>
           )}
           <button
@@ -330,10 +341,10 @@ export function BatchViewer({
         <div className="px-6 py-10 text-center">
           <Boxes className="w-6 h-6 text-[#817a70] mx-auto mb-2" />
           <p className="text-xs font-medium text-[#302e2a]">
-            No Kaggle GPU batches match the current filter
+            No Kaggle {kaggleShort} batches match the current filter
           </p>
           <p className="text-xs text-[#817a70] mt-1 max-w-md mx-auto">
-            Pipeline 1 (H.264) processes 2 episodes concurrently on the VM with zero batch wait — as soon as one finishes, the next enters immediately. Pipeline 2 (HEVC/AV1) seals into a Kaggle GPU batch (10 eps / 10 GB / 90s idle settle).
+            Pipeline 1 (H.264) processes 2 episodes concurrently on the VM with zero batch wait — as soon as one finishes, the next enters immediately. Pipeline 2 (HEVC/AV1) seals into a Kaggle {kaggleShort} batch ({effectiveMaxItems} eps / {effectiveMaxGb} GB / 90s idle settle).
           </p>
         </div>
       ) : (

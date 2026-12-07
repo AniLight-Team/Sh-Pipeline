@@ -22,8 +22,13 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
   const maxStagingGb = (storage.maxStagingBytes / (1024 * 1024 * 1024)).toFixed(0);
   const stagingPercent = Math.min(100, Math.round((storage.stagedBytes / storage.maxStagingBytes) * 100));
 
-  const totalCapacity = concurrency?.max || Math.max(2, (accounts.kaggle.length || 1) * 2);
+  const computeMode = concurrency?.computeMode ?? "cpu";
+  const isGpuMode = computeMode === "gpu";
+  const maxPerAccount = concurrency?.maxPerAccount || accounts.kaggle[0]?.maxTasks || (isGpuMode ? 2 : 3);
+  const totalCapacity = concurrency?.max || Math.max(2, (accounts.kaggle.length || 1) * maxPerAccount);
   const activeCount = concurrency?.active || activeBatches.length;
+  const kaggleShort = isGpuMode ? "GPU" : "CPU";
+  const kaggleDesc = isGpuMode ? "Kaggle GPU Acceleration" : `Kaggle CPU · libx264 (${concurrency?.x264Preset || "faster"})`;
 
   return (
     <div className="space-y-4">
@@ -35,7 +40,7 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
             <div className="flex items-center justify-between mb-2">
               <span className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5 font-sans">
                 <Zap className="w-3.5 h-3.5 text-indigo-400" />
-                GPU Concurrency
+                Kaggle {kaggleShort} Concurrency
               </span>
               <span
                 className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
@@ -61,7 +66,7 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
           <div className="mt-3 pt-2.5 border-t border-white/[0.06] flex items-center justify-between text-[11px] text-zinc-400">
             <span>Limit Formula:</span>
             <span className="font-mono text-zinc-300">
-              {accounts.kaggle.length} accts × 2 = {totalCapacity} max
+              {accounts.kaggle.length} accts × {maxPerAccount} = {totalCapacity} max
             </span>
           </div>
         </div>
@@ -149,41 +154,39 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
             </div>
 
             <div className="space-y-1.5 mt-2">
-              {accounts.kaggle.slice(0, 2).map((acc) => (
-                <div
-                  key={acc.username}
-                  className="flex items-center justify-between text-xs p-1.5 rounded-xl bg-white/[0.02] border border-white/[0.05]"
-                >
-                  <span className="font-mono text-zinc-300 truncate max-w-[110px]" title={acc.username}>
-                    {acc.username}
-                  </span>
-
-                  {/* Dual-Slot Indicators */}
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-zinc-500 font-mono">
-                      {acc.activeTasks ?? 0}/2
+              {accounts.kaggle.map((acc) => {
+                const slotCount = Math.max(1, acc.maxTasks || maxPerAccount);
+                return (
+                  <div
+                    key={acc.username}
+                    className="flex items-center justify-between text-xs p-1.5 rounded-xl bg-white/[0.02] border border-white/[0.05]"
+                  >
+                    <span className="font-mono text-zinc-300 truncate max-w-[110px]" title={acc.username}>
+                      {acc.username}
                     </span>
-                    <div className="flex items-center gap-1">
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          acc.slots?.[0] || (acc.activeTasks ?? 0) >= 1
-                            ? "bg-indigo-400 animate-pulse"
-                            : "bg-zinc-700"
-                        }`}
-                        title="Slot 1"
-                      />
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          acc.slots?.[1] || (acc.activeTasks ?? 0) >= 2
-                            ? "bg-indigo-400 animate-pulse"
-                            : "bg-zinc-700"
-                        }`}
-                        title="Slot 2"
-                      />
+
+                    {/* Dynamic Slot Indicators */}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] text-zinc-500 font-mono">
+                        {acc.activeTasks ?? 0}/{slotCount}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {Array.from({ length: slotCount }, (_, slotIdx) => (
+                          <span
+                            key={slotIdx}
+                            className={`w-2 h-2 rounded-full ${
+                              acc.slots?.[slotIdx] || (acc.activeTasks ?? 0) >= slotIdx + 1
+                                ? "bg-indigo-400 animate-pulse"
+                                : "bg-zinc-700"
+                            }`}
+                            title={`Slot ${slotIdx + 1}`}
+                          />
+                        ))}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -210,7 +213,7 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
               </h3>
             </div>
             <span className="text-[11px] font-mono text-zinc-400">
-              Kaggle GPU Acceleration
+              {kaggleDesc}
             </span>
           </div>
 
