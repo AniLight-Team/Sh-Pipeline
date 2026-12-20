@@ -23,9 +23,15 @@ export function KaggleAccountsModal({ isOpen, onClose, stats, onNotice }: Kaggle
   const isGpuMode = computeMode === "gpu";
   const x264Preset = stats?.concurrency?.x264Preset || "faster";
   const maxPerAccount = stats?.concurrency?.maxPerAccount || accounts[0]?.maxTasks || (isGpuMode ? 2 : 3);
-  const healthyCount = stats?.kaggleHealth?.healthyCount ?? accounts.filter((a) => a.healthy !== false).length;
-  const degradedCount = stats?.kaggleHealth?.degradedCount ?? accounts.filter((a) => a.healthy === false).length;
-  const allDegraded = stats?.kaggleHealth?.allDegraded ?? (accounts.length === 0 || healthyCount === 0);
+  const healthyCount = stats?.kaggleHealth?.healthyCount ?? accounts.filter((a) => a.health === "healthy").length;
+  const degradedCount = stats?.kaggleHealth?.degradedCount ?? accounts.filter((a) => a.health === "degraded").length;
+  const unknownCount = accounts.filter((a) => a.health === "unknown").length;
+  const allDegraded = stats?.kaggleHealth?.allDegraded ?? (accounts.length === 0 || degradedCount === accounts.length);
+  const pollIntervalSec = stats?.kaggleHealth?.pollIntervalSeconds || 3600;
+  const pollIntervalLabel =
+    pollIntervalSec >= 3600
+      ? `${Number((pollIntervalSec / 3600).toFixed(1))}h`
+      : `${Math.max(1, Math.round(pollIntervalSec / 60))}m`;
   const totalSlots = stats?.concurrency?.max ?? (allDegraded ? 0 : Math.max(maxPerAccount, healthyCount * maxPerAccount));
   const activeSlots = stats?.concurrency?.active || 0;
   const computeDesc = isGpuMode ? "T4×2 GPU" : `CPU libx264 (${x264Preset})`;
@@ -102,6 +108,8 @@ export function KaggleAccountsModal({ isOpen, onClose, stats, onNotice }: Kaggle
           <div className="text-xs font-mono text-right">
             {allDegraded ? (
               <span className="text-[#ad4a3e] font-semibold">All Kaggle Accounts Degraded</span>
+            ) : unknownCount > 0 && healthyCount === 0 ? (
+              <span className="text-[#716c63]">Checking Kaggle Account Health...</span>
             ) : degradedCount > 0 ? (
               <span className="text-[#92703e]">
                 Degraded Pool ({healthyCount}/{accounts.length} Healthy · Round-Robin)
@@ -115,7 +123,7 @@ export function KaggleAccountsModal({ isOpen, onClose, stats, onNotice }: Kaggle
             )}
             {stats?.kaggleHealth?.lastPollAt && (
               <div className="text-[11px] text-[#817a70] mt-0.5">
-                Last poll: {new Date(stats.kaggleHealth.lastPollAt).toLocaleTimeString()} (every {Math.round((stats.kaggleHealth.pollIntervalSeconds || 300) / 60)}m)
+                Last poll: {new Date(stats.kaggleHealth.lastPollAt).toLocaleTimeString()} (every {pollIntervalLabel})
               </div>
             )}
           </div>
@@ -163,7 +171,7 @@ export function KaggleAccountsModal({ isOpen, onClose, stats, onNotice }: Kaggle
             accounts.map((acc, idx) => {
               const accountBatches = activeBatches.filter((b) => b.kaggleUsername === acc.username);
               const slotCount = Math.max(1, acc.maxTasks || maxPerAccount);
-              const isDegraded = acc.health === "degraded" || acc.healthy === false;
+              const isDegraded = acc.health === "degraded";
               const isUnknown = acc.health === "unknown";
               const slotGridClass =
                 slotCount >= 4

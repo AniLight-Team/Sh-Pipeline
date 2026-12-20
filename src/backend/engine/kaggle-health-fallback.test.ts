@@ -14,6 +14,7 @@ import {
   evaluateVmCpuFallbackGate,
 } from "./vm-cpu-fallback.js";
 import { PipelineEngineService } from "./service.js";
+import { KAGGLE_HEALTH_POLL_INTERVAL_MS } from "../config.js";
 import type { KaggleAccount } from "./types.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -23,14 +24,16 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-test("defaultProbeKaggleAccount marks 200 healthy, fails fast on 401/403 auth errors, and identifies 429 rate limits", async () => {
+test("defaultProbeKaggleAccount checks kernels/list (strict auth), marks 200 healthy, fails fast on 401/403, and defaults poll interval to 1 hour", async () => {
+  assert.equal(KAGGLE_HEALTH_POLL_INTERVAL_MS, 3_600_000, "default Kaggle health poll interval must be 1 hour");
+
   const origFetch = globalThis.fetch;
   try {
     // 1. 200 OK -> healthy
     let calls = 0;
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
       calls++;
-      assert.equal(String(input), "https://www.kaggle.com/api/v1/datasets/list?group=my&page=1");
+      assert.equal(String(input), "https://www.kaggle.com/api/v1/kernels/list?user=u1&pageSize=1");
       assert.equal((init?.headers as Record<string, string>)?.Authorization, "Bearer KGAT_valid");
       return jsonResponse([]);
     }) as typeof fetch;
@@ -89,6 +92,13 @@ test("KaggleAccountHealthManager degrades failed accounts, rotates healthy accou
       isRateLimit: Boolean(s.rl),
     };
   });
+
+  // Before initial check, unknown accounts are NOT falsely counted as confirmed healthy
+  const beforeSummary = manager.getSummary(accounts);
+  assert.equal(beforeSummary.healthyCount, 0);
+  assert.equal(beforeSummary.unknownCount, 4);
+  assert.equal(beforeSummary.degradedCount, 0);
+  assert.equal(beforeSummary.allDegraded, false);
 
   // Initial health check: acc_b fails -> degraded; acc_a, acc_c, acc_d healthy
   await manager.checkAllAccounts({ accounts, paceMs: 0, reason: "test_initial" });

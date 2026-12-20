@@ -113,7 +113,7 @@ export const KAGGLE_QUEUED_STALL_COOLDOWN_MS =
 
 // ── Kaggle Health Polling Configuration ───────────────────────
 export const KAGGLE_HEALTH_POLL_INTERVAL_MS =
-  Math.max(30, parseInt(process.env.KAGGLE_HEALTH_POLL_INTERVAL_SEC || "300", 10)) * 1000;
+  Math.max(30, parseInt(process.env.KAGGLE_HEALTH_POLL_INTERVAL_SEC || "3600", 10)) * 1000;
 export const KAGGLE_HEALTH_PROBE_TIMEOUT_MS =
   Math.max(5, parseInt(process.env.KAGGLE_HEALTH_PROBE_TIMEOUT_SEC || "15", 10)) * 1000;
 

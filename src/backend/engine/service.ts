@@ -3367,6 +3367,7 @@ export class PipelineEngineService {
             status: "encoding",
             pipelineType: "kaggle_gpu",
             batchId: null,
+            lastError: null,
             metadata: nextMeta,
             heartbeatAt: new Date(),
             updatedAt: new Date(),
@@ -3545,9 +3546,13 @@ export class PipelineEngineService {
 
     await kaggleHealthMonitor.ensureInitialCheck();
 
-    // 2. If ALL Kaggle accounts are degraded, use throttled On-VM CPU fallback instead of sealing Kaggle batches
+    // 2. If ALL Kaggle accounts are degraded, use throttled On-VM CPU fallback instead of sealing Kaggle batches.
+    // Only bypass the inter-job pacing cooldown on explicit manual flushes (never on automatic background/storage ticks).
     if (kaggleHealthMonitor.areAllAccountsDegraded()) {
-      await this.drainVmCpuFallbackQueue({ ignoreCooldown: Boolean(options.forceFlush) });
+      const isExplicitManualFlush =
+        Boolean(options.forceFlush) &&
+        (options.triggerReason === "manual_api" || options.triggerReason === "manual_flush");
+      await this.drainVmCpuFallbackQueue({ ignoreCooldown: isExplicitManualFlush });
       return [];
     }
 
@@ -4507,62 +4512,83 @@ export class PipelineEngineService {
           );
         }
 
-        const altAccount = await this.selectAlternateKaggleAccount(prevAccount.username);
-        if (!altAccount) {
+        const triedUsernames = new Set<string>([prevAccount.username]);
+        const failureSummary: string[] = [`@${prevAccount.username} (${uploadErr?.message || uploadErr})`];
+        let uploadedOnAlternate = false;
+
+        while (true) {
+          const altAccount = await this.selectAlternateKaggleAccount(triedUsernames);
+          if (!altAccount) break;
+          triedUsernames.add(altAccount.username);
+
+          const altDatasetSlug = this.generateBatchDatasetSlug(batchId);
+          const altKernelSlug = this.generateBatchKernelSlug(batchId);
+          log.warn(
+            "PipelineEngine",
+            `Batch #${batchId}: Dataset upload failed on previous account (${failureSummary[failureSummary.length - 1]}). Rotating to alternate healthy Kaggle account @${altAccount.username} with fresh slug '${altDatasetSlug}'...`,
+          );
+          account = altAccount;
+          activeDatasetSlug = altDatasetSlug;
+          activeKernelSlug = altKernelSlug;
+
           await db
             .update(schema.pipelineBatch)
-            .set({ datasetSlug: null, kernelSlug: null, heartbeatAt: new Date(), updatedAt: new Date() })
+            .set({
+              kaggleUsername: account.username,
+              datasetSlug: activeDatasetSlug,
+              kernelSlug: activeKernelSlug,
+              heartbeatAt: new Date(),
+              updatedAt: new Date(),
+            })
             .where(eq(schema.pipelineBatch.id, batchId));
-          throw uploadErr;
+
+          try {
+            activeDatasetSlug = await videoManager.uploadBatchDatasetRest(
+              uploadItems,
+              activeDatasetSlug,
+              account.username,
+              account.key,
+              touchHeartbeat,
+            );
+            this.reportKaggleRuntimeSuccess(account.username);
+            uploadedOnAlternate = true;
+            break;
+          } catch (altUploadErr: any) {
+            this.reportKaggleRuntimeError(account.username, altUploadErr);
+            failureSummary.push(`@${account.username} (${altUploadErr?.message || altUploadErr})`);
+            if (!kaggleHealthMonitor.isAccountDegraded(account.username)) {
+              await this.cleanupKaggleBatchResources(
+                videoManager,
+                account,
+                { datasetSlug: activeDatasetSlug },
+                `batch #${batchId} fallback upload failure on @${account.username}`,
+              );
+            }
+          }
         }
 
-        const altDatasetSlug = this.generateBatchDatasetSlug(batchId);
-        const altKernelSlug = this.generateBatchKernelSlug(batchId);
-        log.warn(
-          "PipelineEngine",
-          `Batch #${batchId}: Dataset upload failed on @${prevAccount.username} (${uploadErr?.message || uploadErr}). Rotating to alternate healthy Kaggle account @${altAccount.username} with fresh slug '${altDatasetSlug}'...`,
-        );
-        account = altAccount;
-        activeDatasetSlug = altDatasetSlug;
-        activeKernelSlug = altKernelSlug;
-
-        await db
-          .update(schema.pipelineBatch)
-          .set({
-            kaggleUsername: account.username,
-            datasetSlug: activeDatasetSlug,
-            kernelSlug: activeKernelSlug,
-            heartbeatAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.pipelineBatch.id, batchId));
-
-        try {
-          activeDatasetSlug = await videoManager.uploadBatchDatasetRest(
-            uploadItems,
-            activeDatasetSlug,
-            account.username,
-            account.key,
-            touchHeartbeat,
-          );
-          this.reportKaggleRuntimeSuccess(account.username);
-        } catch (altUploadErr: any) {
-          this.reportKaggleRuntimeError(account.username, altUploadErr);
-          if (!kaggleHealthMonitor.isAccountDegraded(account.username)) {
-            await this.cleanupKaggleBatchResources(
-              videoManager,
-              account,
-              { datasetSlug: activeDatasetSlug },
-              `batch #${batchId} fallback upload failure on @${account.username}`,
-            );
-          }
+        if (!uploadedOnAlternate) {
           await db
             .update(schema.pipelineBatch)
             .set({ datasetSlug: null, kernelSlug: null, heartbeatAt: new Date(), updatedAt: new Date() })
             .where(eq(schema.pipelineBatch.id, batchId));
-          throw new Error(
-            `Dataset upload failed on @${prevAccount.username} (${uploadErr?.message || uploadErr}) and fallback @${account.username} (${altUploadErr?.message || altUploadErr})`,
-          );
+
+          const combinedMsg = `Dataset upload failed across Kaggle accounts: ${failureSummary.join("; ")}`;
+          if (kaggleHealthMonitor.areAllAccountsDegraded()) {
+            await this.handleBatchFailure(
+              batchId,
+              `${combinedMsg} — all Kaggle accounts degraded; releasing jobs to staged for On-VM CPU fallback`,
+              { preserveJobAttempts: true },
+            );
+            return {
+              skipped: true,
+              empty: true,
+              datasetSlug: "",
+              kernelSlug: "",
+              kaggleUsername: account.username,
+            };
+          }
+          throw new Error(combinedMsg);
         }
       }
 
@@ -5492,6 +5518,19 @@ export class PipelineEngineService {
           continue;
         }
 
+        if (
+          !this.isBatchVmRemux(batch) &&
+          batch.status === "created" &&
+          !this.activeExecutingBatchIds.has(batch.id) &&
+          kaggleHealthMonitor.areAllAccountsDegraded()
+        ) {
+          const errMsg = "All Kaggle accounts are degraded; releasing created batch back to staged for On-VM CPU fallback";
+          await this.handleBatchFailure(batch.id, errMsg, { preserveJobAttempts: true });
+          failedBatches++;
+          details.push(`Batch #${batch.id}: released created batch to On-VM CPU fallback`);
+          continue;
+        }
+
         const isTargetBatch = options.forceBatchId === batch.id;
         const isStale = !batch.heartbeatAt || batch.heartbeatAt < twoMinsAgo;
 
@@ -5610,14 +5649,17 @@ export class PipelineEngineService {
               details.push(`Job #${job.id}: marked completed (had resultPayload)`);
             } else {
               const hasStaged = this.hasValidStagedFiles(job);
-              const canRetry = hasStaged && job.attempt < MAX_JOB_ATTEMPTS;
               const batchErr = parentBatch?.lastError || "Batch terminated while job was in encoding state";
+              const preserveAttempts =
+                isKaggleAuthOrAccountError(batchErr) ||
+                /currently degraded|account_rotated|stuck in 'queued'|rate limit|http 429/i.test(batchErr);
+              const canRetry = hasStaged && (preserveAttempts || job.attempt < MAX_JOB_ATTEMPTS);
               await db
                 .update(schema.pipelineJob)
                 .set({
                   status: canRetry ? "staged" : "failed",
                   batchId: null,
-                  attempt: canRetry ? job.attempt + 1 : job.attempt,
+                  attempt: canRetry ? (preserveAttempts ? job.attempt : job.attempt + 1) : job.attempt,
                   lastError: canRetry
                     ? `Recovered from Batch #${job.batchId} (${batchErr}); re-staged for retry`
                     : `Batch #${job.batchId} failed: ${batchErr}`,
@@ -6771,7 +6813,8 @@ export class PipelineEngineService {
       nowMs,
     });
     const allKaggleDegraded = healthSummary.allDegraded;
-    const healthyKaggleSlots = healthSummary.healthyCount * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT;
+    const eligibleAccountCount = healthSummary.healthyCount + healthSummary.unknownCount;
+    const healthyKaggleSlots = eligibleAccountCount * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT;
     const maxConcurrentBatches = allKaggleDegraded
       ? 0
       : Math.max(KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT, healthyKaggleSlots);

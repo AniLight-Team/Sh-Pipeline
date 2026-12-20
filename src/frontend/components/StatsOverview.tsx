@@ -156,7 +156,8 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
             <div className="space-y-1.5 mt-2">
               {accounts.kaggle.map((acc) => {
                 const slotCount = Math.max(1, acc.maxTasks || maxPerAccount);
-                const isDegraded = acc.health === "degraded" || acc.healthy === false;
+                const isDegraded = acc.health === "degraded";
+                const isUnknown = acc.health === "unknown";
                 return (
                   <div
                     key={acc.username}
@@ -165,7 +166,7 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
                         ? "bg-rose-500/10 border-rose-500/30"
                         : "bg-white/[0.02] border-white/[0.05]"
                     }`}
-                    title={isDegraded ? acc.degradedReason || "Degraded" : acc.username}
+                    title={isDegraded ? acc.degradedReason || "Degraded" : isUnknown ? "Pending health check" : acc.username}
                   >
                     <span className={`font-mono truncate max-w-[110px] ${isDegraded ? "text-rose-300" : "text-zinc-300"}`}>
                       {acc.username}
@@ -175,6 +176,8 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
                     <div className="flex items-center gap-1.5">
                       {isDegraded ? (
                         <span className="text-[10px] text-rose-300 font-mono uppercase">degraded</span>
+                      ) : isUnknown ? (
+                        <span className="text-[10px] text-zinc-400 font-mono uppercase">checking</span>
                       ) : (
                         <>
                           <span className="text-[10px] text-zinc-500 font-mono">

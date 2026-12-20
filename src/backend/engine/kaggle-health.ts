@@ -83,15 +83,16 @@ export function extractHttpStatusFromError(errOrMsg: unknown): number | null {
 
 /**
  * Default lightweight authenticated Kaggle health probe.
- * Uses GET /api/v1/datasets/list?group=my&page=1 which strictly requires valid authentication
- * (returns HTTP 200 JSON array for valid accounts and HTTP 401/403 for expired/revoked tokens).
+ * Uses GET /api/v1/kernels/list?user=<username>&pageSize=1 which strictly enforces authentication
+ * (returns HTTP 200 JSON array for valid accounts and HTTP 401 Unauthenticated for expired/revoked tokens;
+ * unlike /datasets/list?group=my which Kaggle silently returns 200 [] on even for unauthenticated requests).
  * Fails fast on 401/403 (zero retries); retries once on transient network/5xx errors.
  */
 export async function defaultProbeKaggleAccount(
   account: KaggleAccount,
   timeoutMs: number = KAGGLE_HEALTH_PROBE_TIMEOUT_MS,
 ): Promise<KaggleProbeResult> {
-  const url = "https://www.kaggle.com/api/v1/datasets/list?group=my&page=1";
+  const url = `https://www.kaggle.com/api/v1/kernels/list?user=${encodeURIComponent(account.username)}&pageSize=1`;
   const authHeader = buildKaggleAuthHeader(account.username, account.key);
   const headers: Record<string, string> = {
     Authorization: authHeader,
@@ -387,7 +388,6 @@ export class KaggleAccountHealthManager {
       const rec = this.records.get(a.username);
       if (!rec || rec.health === "unknown") {
         unknownCount++;
-        healthyCount++;
       } else if (rec.health === "degraded") {
         degradedCount++;
       } else {
