@@ -9,6 +9,7 @@ try {
     "--import", "tsx", "--test",
     "src/backend/engine/pipeline.test.ts",
     "src/backend/engine/kaggle-cleanup.test.ts",
+    "src/backend/engine/kaggle-health-fallback.test.ts",
     "src/backend/engine/hf-upload.test.ts",
     "src/backend/engine/animetosho.client.test.ts",
     "src/backend/engine/discovery-titles.test.ts",

@@ -119,8 +119,10 @@ async function runAutonomousReconciliationTick() {
     await PipelineEngineService.ensureTables();
 
     // 0. Reconcile retired-account / stuck encoding batches & drain Pipeline 1 (2-at-a-time VM Direct-Remux queue)
+    //    and drain On-VM CPU fallback queue if all Kaggle accounts are currently degraded.
     await PipelineEngineService.reconcileStuckEncodingStates({ liveKaggleCheck: false }).catch(() => {});
     await PipelineEngineService.drainVmRemuxQueue().catch(() => {});
+    await PipelineEngineService.drainVmCpuFallbackQueue().catch(() => {});
 
     // 1. Retry any pending callbacks to Main Backend (localhost:4000)
     await PipelineEngineService.retryPendingCallbacks().catch(() => {});
@@ -259,6 +261,15 @@ const start = async () => {
     log.success("Server", `🚀 Pipeline Service running at http://${HOST}:${PORT}`);
     log.info("Server", `📡 Inngest App 'sh-pipeline' ready at http://${HOST}:${PORT}/api/inngest`);
 
+    // Start initial Kaggle account health check immediately + periodic polling
+    PipelineEngineService.startKaggleHealthPolling({
+      onStateChange: () => {
+        setImmediate(() => {
+          runAutonomousReconciliationTick().catch(() => {});
+        });
+      },
+    });
+
     // Auto-register with Inngest Server (localhost:8288) and run initial recovery pass 2s after boot
     setTimeout(async () => {
       await registerWithInngestServer();
@@ -290,6 +301,7 @@ const start = async () => {
 
 const gracefulShutdown = async (signal: string) => {
   log.info("Server", `Received ${signal}, shutting down gracefully...`);
+  PipelineEngineService.stopKaggleHealthPolling();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   if (startupCleanupTimer) clearTimeout(startupCleanupTimer);
   await app.close().catch(() => {});

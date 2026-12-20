@@ -35,6 +35,7 @@ import {
   KIRA_VM_MAX_CONCURRENT_BATCHES,
   KIRA_VM_BATCH_MAX_ITEMS,
   KIRA_VM_BATCH_SAFE_MAX_BYTES,
+  KIRA_VM_CPU_FALLBACK_ENABLED,
   KAGGLE_COMPUTE_MODE,
   KAGGLE_CPU_X264_PRESET,
   KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
@@ -46,6 +47,16 @@ import {
   getKiraStagingDir,
   loadAccountsFromEnv,
 } from "../config.js";
+import {
+  kaggleHealthMonitor,
+  isKaggleAuthOrAccountError,
+  extractHttpStatusFromError,
+  type KaggleAccountHealthRecord,
+} from "./kaggle-health.js";
+import {
+  inspectVmCapability,
+  evaluateVmCpuFallbackGate,
+} from "./vm-cpu-fallback.js";
 import {
   CALLBACK_DELAYS_MS,
   FAILED_RELEASE_REOPEN_COOLDOWN_MS,
@@ -134,21 +145,74 @@ let currentExecutionPolicy: PipelineExecutionPolicy = loadInitialExecutionPolicy
 // Dedicated VM direct-remux concurrency limiter (Pipeline 1: H.264 -c:v copy)
 const vmRemuxQueue = new PQueue({ concurrency: KIRA_VM_MAX_CONCURRENT_BATCHES });
 
+// Strictly single-concurrency VM CPU fallback limiter (only engaged when ALL Kaggle accounts are degraded)
+const vmCpuFallbackQueue = new PQueue({ concurrency: 1 });
+
 // High-concurrency Stage 1 discovery & download queue for standalone fallback execution
 export const stage1DiscoveryQueue = new PQueue({ concurrency: KIRA_DISCOVERY_CONCURRENCY });
 
 export class PipelineEngineService {
   public static readonly stage1DiscoveryQueue = stage1DiscoveryQueue;
   private static readonly activeVmRemuxJobIds = new Set<number>();
+  private static readonly activeVmCpuFallbackJobIds = new Set<number>();
   private static readonly activeExecutingBatchIds = new Set<number>();
   private static readonly activeDiscoveringJobIds = new Set<number>();
   private static readonly kaggleQueuedStallCooldownUntil = new Map<string, number>();
   private static readonly torrentFileTransfers = new Map<string, Promise<unknown>>();
   private static storedSourceDownload: { jobId: number; sizeBytes: number } | null = null;
   private static isDrainingVmRemux = false;
+  private static isDrainingVmCpuFallback = false;
+  private static vmCpuFallbackNextAllowedAt = 0;
+  private static lastVmCpuThrottleLogAt = 0;
   private static isReconcilingEncoding = false;
   private static isCleaningKaggleOrphans = false;
   private static isCleaningStagedOrphans = false;
+
+  public static getActiveVmCpuFallbackCount(): number {
+    return this.activeVmCpuFallbackJobIds.size;
+  }
+
+  public static isVmCpuFallbackActive(): boolean {
+    return KIRA_VM_CPU_FALLBACK_ENABLED && kaggleHealthMonitor.areAllAccountsDegraded();
+  }
+
+  public static async checkAllKaggleAccountsHealth(options?: {
+    reason?: string;
+    paceMs?: number;
+  }): Promise<KaggleAccountHealthRecord[]> {
+    return await kaggleHealthMonitor.checkAllAccounts(options);
+  }
+
+  public static async checkAllKaggleAccountsHealthIfDue(options?: {
+    force?: boolean;
+    reason?: string;
+  }): Promise<KaggleAccountHealthRecord[] | null> {
+    return await kaggleHealthMonitor.checkAllAccountsIfDue(options);
+  }
+
+  public static startKaggleHealthPolling(options?: {
+    intervalMs?: number;
+    onStateChange?: (summary: { allDegraded: boolean; healthyCount: number; degradedCount: number }) => void;
+  }): void {
+    kaggleHealthMonitor.startPolling(options);
+  }
+
+  public static stopKaggleHealthPolling(): void {
+    kaggleHealthMonitor.stopPolling();
+  }
+
+  private static reportKaggleRuntimeError(username: string | null | undefined, err: unknown): void {
+    if (!username) return;
+    if (isKaggleAuthOrAccountError(err)) {
+      const msg = err instanceof Error ? err.message : String(err || "Authentication error");
+      kaggleHealthMonitor.markDegraded(username, msg, extractHttpStatusFromError(err));
+    }
+  }
+
+  private static reportKaggleRuntimeSuccess(username: string | null | undefined): void {
+    if (!username) return;
+    kaggleHealthMonitor.markHealthy(username, 200);
+  }
 
   public static getExecutionPolicy(): PipelineExecutionPolicy {
     return currentExecutionPolicy;
@@ -528,7 +592,11 @@ export class PipelineEngineService {
       const root = path.resolve(getKiraStagingDir());
       const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-        if (entry.isDirectory() && entry.name.startsWith(`vm_remux_${job.id}_`)) {
+        if (
+          entry.isDirectory() &&
+          (entry.name.startsWith(`vm_remux_${job.id}_`) ||
+            entry.name.startsWith(`vm_cpu_fallback_${job.id}_`))
+        ) {
           const target = path.resolve(root, entry.name);
           if (path.dirname(target) === root) await fs.promises.rm(target, { recursive: true, force: true });
         }
@@ -2595,7 +2663,10 @@ export class PipelineEngineService {
     }
 
     const searchDelays = QUALITY_BACKFILL_SEARCH_DELAYS_MS;
-    if (this.getExecutionPolicy() === "vm_remux_only" || !videoManager.getKaggleAccounts().length) {
+    if (
+      this.getExecutionPolicy() === "vm_remux_only" ||
+      (!videoManager.getKaggleAccounts().length && !KIRA_VM_CPU_FALLBACK_ENABLED)
+    ) {
       return retryLater(searchDelays[1], "Waiting for Kaggle GPU encoding to be available for lower-quality backfill");
     }
 
@@ -2768,6 +2839,17 @@ export class PipelineEngineService {
 
     if (stats.stagedGpuCount === 0) {
       return { shouldSeal: false, reason: "no_staged_gpu_jobs", stats };
+    }
+
+    // If ALL Kaggle accounts are currently degraded (or none configured), route staged Pipeline 2 jobs
+    // safely to the throttled On-VM CPU fallback worker instead of sealing doomed Kaggle batches.
+    if (kaggleHealthMonitor.areAllAccountsDegraded()) {
+      if (KIRA_VM_CPU_FALLBACK_ENABLED) {
+        setImmediate(() => {
+          this.drainVmCpuFallbackQueue({ ignoreCooldown: forceFlush }).catch(() => {});
+        });
+      }
+      return { shouldSeal: false, reason: "all_kaggle_degraded_vm_cpu_fallback", stats };
     }
 
     if (forceFlush) {
@@ -2980,6 +3062,11 @@ export class PipelineEngineService {
       return { batchId: null, jobCount: 0, totalBytes: 0 };
     }
 
+    await kaggleHealthMonitor.ensureInitialCheck();
+    if (kaggleHealthMonitor.areAllAccountsDegraded(kaggleAccounts)) {
+      return { batchId: null, jobCount: 0, totalBytes: 0 };
+    }
+
     const readiness = await this.evaluateBatchSealReadiness(Boolean(options.forceFlush));
     if (!readiness.shouldSeal || readiness.stats.stagedGpuCount === 0) {
       return { batchId: null, jobCount: 0, totalBytes: 0 };
@@ -2992,7 +3079,11 @@ export class PipelineEngineService {
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
 
-      const maxConcurrentBatches = kaggleAccounts.length * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT;
+      const healthyAccounts = kaggleHealthMonitor.getHealthyAccounts(kaggleAccounts);
+      if (healthyAccounts.length === 0) {
+        return { batchId: null, jobCount: 0, totalBytes: 0 };
+      }
+      const maxConcurrentBatches = healthyAccounts.length * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT;
 
       const allActiveBatches = await tx
         .select({
@@ -3012,17 +3103,17 @@ export class PipelineEngineService {
           ]),
         );
 
-      const configuredUsernames = new Set(kaggleAccounts.map((a) => a.username));
+      const healthyUsernames = new Set(healthyAccounts.map((a) => a.username));
       const activeGpuBatches = allActiveBatches.filter(
         (b) =>
           !this.isBatchVmRemux(b) &&
-          (!b.kaggleUsername || configuredUsernames.has(b.kaggleUsername)),
+          (!b.kaggleUsername || healthyUsernames.has(b.kaggleUsername)),
       );
 
       if (activeGpuBatches.length >= maxConcurrentBatches) {
         log.info(
           "PipelineEngine",
-          `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Cluster at full capacity (${activeGpuBatches.length}/${maxConcurrentBatches} active notebooks). Staged HEVC/AV1 episodes will seal as soon as a slot frees.`,
+          `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Healthy Kaggle cluster at full capacity (${activeGpuBatches.length}/${maxConcurrentBatches} active notebooks across ${healthyAccounts.length}/${kaggleAccounts.length} healthy account(s)). Staged HEVC/AV1 episodes will seal as soon as a slot frees.`,
         );
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
@@ -3034,38 +3125,29 @@ export class PipelineEngineService {
         }
       }
 
-      const nowMs = Date.now();
-      const eligibleAccounts = kaggleAccounts
-        .map((acc) => ({
-          account: acc,
-          activeCount: usageMap[acc.username] || 0,
-          cooldownUntil: this.kaggleQueuedStallCooldownUntil.get(acc.username) || 0,
-        }))
-        .filter((item) => item.activeCount < KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT)
-        .sort((a, b) => {
-          const aStalled = a.cooldownUntil > nowMs ? 1 : 0;
-          const bStalled = b.cooldownUntil > nowMs ? 1 : 0;
-          if (aStalled !== bStalled) return aStalled - bStalled;
-          if (aStalled === 1 && a.cooldownUntil !== b.cooldownUntil) {
-            return a.cooldownUntil - b.cooldownUntil;
-          }
-          return a.activeCount - b.activeCount;
-        });
+      const selection = kaggleHealthMonitor.selectNextHealthyAccount({
+        accounts: kaggleAccounts,
+        usageMap,
+        queuedStallCooldownUntil: this.kaggleQueuedStallCooldownUntil,
+        maxTasksPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+        enforceSlotLimit: true,
+        allowQueuedStallFallback: Boolean(options.forceFlush),
+        advanceCursor: true,
+      });
 
-      if (eligibleAccounts.length === 0) {
+      if (!selection.account) {
+        if (selection.allHealthyStalled && selection.minStallWaitMs > 0) {
+          const waitMin = Math.ceil(selection.minStallWaitMs / 60_000);
+          log.warn(
+            "PipelineEngine",
+            `[Pipeline 2: ${KAGGLE_MODE_LABEL}] All healthy Kaggle accounts are in queued-stall cooldown (${waitMin}m remaining). Keeping staged jobs safe until cooldown clears.`,
+          );
+        }
         return { batchId: null, jobCount: 0, totalBytes: 0 };
       }
 
-      if (!options.forceFlush && eligibleAccounts[0].cooldownUntil > nowMs) {
-        const waitMin = Math.ceil((eligibleAccounts[0].cooldownUntil - nowMs) / 60_000);
-        log.warn(
-          "PipelineEngine",
-          `[Pipeline 2: ${KAGGLE_MODE_LABEL}] All eligible Kaggle accounts are in queued-stall cooldown (${waitMin}m remaining). Keeping staged jobs safe until cooldown clears or new accounts are configured.`,
-        );
-        return { batchId: null, jobCount: 0, totalBytes: 0 };
-      }
-
-      const selectedAccount = eligibleAccounts[0].account;
+      const selectedAccount = selection.account;
+      const selectedActiveCount = selection.activeCount;
 
       const stagedJobs = await tx
         .select()
@@ -3144,7 +3226,7 @@ export class PipelineEngineService {
 
       log.success(
         "PipelineEngine",
-        `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Sealed Batch #${batch.id} [${effectiveReason}] -> @${selectedAccount.username} (Slot ${eligibleAccounts[0].activeCount + 1}/${KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT}): ${packedJobs.length} HEVC/AV1 job(s), ${(accBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`,
+        `[Pipeline 2: ${KAGGLE_MODE_LABEL}] Sealed Batch #${batch.id} [${effectiveReason}] -> @${selectedAccount.username} (Round-Robin Slot ${selectedActiveCount + 1}/${KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT}): ${packedJobs.length} HEVC/AV1 job(s), ${(accBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`,
       );
 
       return {
@@ -3157,7 +3239,302 @@ export class PipelineEngineService {
   }
 
   /**
-   * Triggers Pipeline 1 (continuous 2-at-a-time VM Direct-Remux queue) AND seals eligible Pipeline 2 (Kaggle GPU) batches.
+   * Throttled On-VM CPU Fallback Queue Drainer:
+   * Activated ONLY when ALL Kaggle accounts are degraded (or none configured).
+   * - Inspects live VM CPU cores, load average, and available RAM before claiming work.
+   * - Runs strictly 1 software libx264 job at a time with <=50% CPU threads and nice -n 19.
+   * - Enforces a safe inter-job cooldown between encodes so the VM is never overloaded.
+   * - Immediately stands down as soon as any Kaggle account recovers on periodic polling.
+   */
+  public static async drainVmCpuFallbackQueue(options: {
+    ignoreCooldown?: boolean;
+  } = {}): Promise<number[]> {
+    if (this.isDrainingVmCpuFallback) return [];
+    if (!KIRA_VM_CPU_FALLBACK_ENABLED) return [];
+    if (this.getExecutionPolicy() === "vm_remux_only") return [];
+
+    await kaggleHealthMonitor.ensureInitialCheck();
+    if (!kaggleHealthMonitor.areAllAccountsDegraded()) {
+      return [];
+    }
+
+    this.isDrainingVmCpuFallback = true;
+    const startedJobIds: number[] = [];
+
+    try {
+      await this.ensureTables();
+
+      // 1. Recover any orphaned unbatched Pipeline 2 job stuck in 'encoding' (e.g. after VM restart)
+      const twoMinsAgo = new Date(Date.now() - 2 * 60 * 1000);
+      const encodingUnbatched = await db
+        .select()
+        .from(schema.pipelineJob)
+        .where(
+          and(
+            eq(schema.pipelineJob.status, "encoding"),
+            isNull(schema.pipelineJob.batchId),
+          ),
+        );
+
+      for (const sj of encodingUnbatched) {
+        if (
+          !this.isJobVmRemux(sj) &&
+          !this.activeVmCpuFallbackJobIds.has(sj.id) &&
+          (!sj.heartbeatAt || sj.heartbeatAt < twoMinsAgo)
+        ) {
+          if (this.hasValidStagedFiles(sj)) {
+            log.warn(
+              "VM:CpuFallback",
+              `Recovering interrupted VM CPU fallback Job #${sj.id} back to 'staged' queue...`,
+            );
+            await db
+              .update(schema.pipelineJob)
+              .set({
+                status: "staged",
+                heartbeatAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.pipelineJob.id, sj.id));
+          } else {
+            await db
+              .update(schema.pipelineJob)
+              .set({
+                status: "queued",
+                stagedFilePath: null,
+                heartbeatAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.pipelineJob.id, sj.id));
+          }
+        }
+      }
+
+      // 2. Check VM capability & safety guardrails (concurrency, cooldown, load average, free RAM)
+      const vmProfile = inspectVmCapability();
+      const gate = evaluateVmCpuFallbackGate(vmProfile, {
+        activeVmCpuFallbackCount: this.activeVmCpuFallbackJobIds.size,
+        activeVmRemuxCount: this.activeVmRemuxJobIds.size,
+        nextAllowedAt: this.vmCpuFallbackNextAllowedAt,
+        ignoreCooldown: Boolean(options.ignoreCooldown),
+      });
+
+      // 3. Fetch staged unbatched Pipeline 2 jobs in FIFO order
+      const allStagedJobs = await db
+        .select()
+        .from(schema.pipelineJob)
+        .where(and(eq(schema.pipelineJob.status, "staged"), isNull(schema.pipelineJob.batchId)))
+        .orderBy(asc(schema.pipelineJob.stagedAt), asc(schema.pipelineJob.id));
+
+      const gpuStagedCandidates = allStagedJobs.filter(
+        (j) => !this.isJobVmRemux(j) && !this.activeVmCpuFallbackJobIds.has(j.id),
+      );
+
+      if (gpuStagedCandidates.length === 0) {
+        return [];
+      }
+
+      if (!gate.allowed) {
+        if (Date.now() - this.lastVmCpuThrottleLogAt > 180_000) {
+          this.lastVmCpuThrottleLogAt = Date.now();
+          log.info(
+            "VM:CpuFallback",
+            `All Kaggle accounts degraded (${gpuStagedCandidates.length} staged job(s) waiting); holding VM CPU encode: ${gate.reason}`,
+          );
+        }
+        return [];
+      }
+
+      for (const job of gpuStagedCandidates) {
+        if (this.activeVmCpuFallbackJobIds.size >= vmProfile.maxConcurrentJobs) {
+          break;
+        }
+        if (!this.hasValidStagedFiles(job)) {
+          log.warn("VM:CpuFallback", `Staged file missing for Job #${job.id}; re-queuing job.`);
+          await db
+            .update(schema.pipelineJob)
+            .set({ status: "queued", stagedFilePath: null, batchId: null, updatedAt: new Date() })
+            .where(eq(schema.pipelineJob.id, job.id));
+          continue;
+        }
+
+        const nextMeta = {
+          ...(job.metadata || {}),
+          processingWorker: "vm_cpu_fallback",
+        };
+        const claimed = await db
+          .update(schema.pipelineJob)
+          .set({
+            status: "encoding",
+            pipelineType: "kaggle_gpu",
+            batchId: null,
+            metadata: nextMeta,
+            heartbeatAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.pipelineJob.id, job.id),
+              eq(schema.pipelineJob.status, "staged"),
+              isNull(schema.pipelineJob.batchId),
+            ),
+          )
+          .returning({ id: schema.pipelineJob.id });
+
+        if (!claimed.length) continue;
+
+        this.activeVmCpuFallbackJobIds.add(job.id);
+        startedJobIds.push(job.id);
+
+        log.warn(
+          "VM:CpuFallback",
+          `All Kaggle accounts degraded -> Claimed Job #${job.id} (Ep ${job.episodeNumber}) for throttled VM CPU encode ` +
+            `(${vmProfile.threadsPerEncode}/${vmProfile.cpuCores} cores, preset=${vmProfile.x264Preset}, cooldown=${Math.round(vmProfile.cooldownMs / 1000)}s)...`,
+        );
+
+        vmCpuFallbackQueue
+          .add(async () => {
+            await this.executeVmCpuFallbackJob(job.id);
+          })
+          .catch((err) => {
+            log.error("VM:CpuFallback", `Worker error for Job #${job.id}: ${err?.message || err}`);
+          });
+
+        break;
+      }
+    } catch (err: any) {
+      log.warn("VM:CpuFallback", `drainVmCpuFallbackQueue warning: ${err?.message || err}`);
+    } finally {
+      this.isDrainingVmCpuFallback = false;
+    }
+
+    return startedJobIds;
+  }
+
+  public static async executeVmCpuFallbackJob(jobId: number): Promise<void> {
+    const vmProfile = inspectVmCapability();
+    const heartbeatTimer = setInterval(() => {
+      db.update(schema.pipelineJob)
+        .set({ heartbeatAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.pipelineJob.id, jobId))
+        .catch(() => {});
+    }, 20_000);
+
+    try {
+      await this.ensureTables();
+      const job = await db.query.pipelineJob.findFirst({
+        where: eq(schema.pipelineJob.id, jobId),
+      });
+      if (!job || job.status === "completed") {
+        return;
+      }
+
+      const videoManager = new VideoEncodingManager();
+
+      try {
+        const stagedQualitiesMap = (job.stagedQualities ||
+          job.metadata?.stagedQualities ||
+          {}) as Partial<Record<VideoResolutionQuality, string>>;
+        const inputPath =
+          (job.stagedFilePath && fs.existsSync(job.stagedFilePath) ? job.stagedFilePath : null) ||
+          (stagedQualitiesMap["1080p"] && fs.existsSync(stagedQualitiesMap["1080p"]!) ? stagedQualitiesMap["1080p"]! : null);
+
+        if (!inputPath) {
+          throw new Error(`No staged input file found on disk for VM CPU fallback Job #${job.id}`);
+        }
+
+        let tracks: [string, number][] = [];
+        if (Array.isArray(job.tracksConfig) && job.tracksConfig.length > 0) {
+          tracks = (job.tracksConfig as [string, number][]).filter(
+            (t) => Array.isArray(t) && (t[0] === "sub" || t[0] === "dub"),
+          );
+        }
+        if (tracks.length === 0) {
+          tracks = job.types.includes("dub") && !job.types.includes("sub") ? [["dub", 0]] : [["sub", 0]];
+        }
+
+        const isBackfill = job.metadata?.kind === "quality_backfill";
+        const outputQualities: VideoResolutionQuality[] = isBackfill
+          ? this.backfillOutputQualities(job)
+          : ["1080p", "720p", "480p"];
+
+        const hfAccount = videoManager.getHfAccountForTarget(job.metadata?.hfUploadTarget);
+        job.metadata = {
+          ...(job.metadata || {}),
+          processingWorker: "vm_cpu_fallback",
+          hfUploadTarget: { owner: hfAccount.owner, bucket: hfAccount.bucket },
+        };
+        await db.update(schema.pipelineJob).set({ metadata: job.metadata }).where(eq(schema.pipelineJob.id, job.id));
+
+        const animeId = job.animeId || job.anilistId || job.anidbId || job.id;
+
+        const records = await videoManager.transcodeAndUploadJobOnVm({
+          jobId: job.id,
+          animeId,
+          episodeNumber: job.episodeNumber,
+          inputPath,
+          tracks,
+          hf: hfAccount,
+          workBaseDir: getKiraStagingDir(),
+          outputQualities,
+          vmProfile,
+          onProgress: async () => {
+            const hb = new Date();
+            await db
+              .update(schema.pipelineJob)
+              .set({ heartbeatAt: hb, updatedAt: hb })
+              .where(eq(schema.pipelineJob.id, job.id));
+          },
+        });
+
+        await this.persistAndDeliverJobCompletion(job, records);
+
+        log.success(
+          "VM:CpuFallback",
+          `Job #${job.id} (Ep ${job.episodeNumber}) finished on VM CPU fallback! Entering ${Math.round(vmProfile.cooldownMs / 1000)}s pacing cooldown.`,
+        );
+      } catch (jobErr: any) {
+        const lastJobErr = jobErr?.message || String(jobErr);
+        log.error("VM:CpuFallback", `Job #${job.id} failed on VM CPU fallback: ${lastJobErr}`);
+
+        const canReStage = job.attempt < MAX_JOB_ATTEMPTS && this.hasValidStagedFiles(job);
+        if (canReStage) {
+          await db
+            .update(schema.pipelineJob)
+            .set({
+              status: "staged",
+              batchId: null,
+              attempt: job.attempt + 1,
+              lastError: lastJobErr,
+              heartbeatAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.pipelineJob.id, job.id));
+        } else {
+          await db
+            .update(schema.pipelineJob)
+            .set({
+              status: "failed",
+              lastError: lastJobErr,
+              heartbeatAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.pipelineJob.id, job.id));
+        }
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      this.activeVmCpuFallbackJobIds.delete(jobId);
+      // Enforce safe pacing cooldown before the next VM CPU fallback encode can begin
+      this.vmCpuFallbackNextAllowedAt = Date.now() + vmProfile.cooldownMs;
+      setImmediate(() => {
+        this.onStagingSpaceFreed().catch(() => {});
+      });
+    }
+  }
+
+  /**
+   * Triggers Pipeline 1 (continuous 2-at-a-time VM Direct-Remux queue) AND seals eligible Pipeline 2 (Kaggle) batches,
+   * automatically falling back to throttled On-VM CPU encoding when ALL Kaggle accounts are degraded.
    */
   public static async sealAvailableBatches(options: {
     forceFlush?: boolean;
@@ -3166,7 +3543,15 @@ export class PipelineEngineService {
     // 1. Drain Pipeline 1 (VM Direct-Remux) 2-slot worker queue immediately (no batching!)
     await this.drainVmRemuxQueue();
 
-    // 2. Seal Pipeline 2 (Kaggle GPU) batches
+    await kaggleHealthMonitor.ensureInitialCheck();
+
+    // 2. If ALL Kaggle accounts are degraded, use throttled On-VM CPU fallback instead of sealing Kaggle batches
+    if (kaggleHealthMonitor.areAllAccountsDegraded()) {
+      await this.drainVmCpuFallbackQueue({ ignoreCooldown: Boolean(options.forceFlush) });
+      return [];
+    }
+
+    // 3. Seal Pipeline 2 (Kaggle) batches in round-robin across healthy accounts
     const sealedBatchIds: number[] = [];
     while (true) {
       const gpuRes = await this.sealStagedBatch(options);
@@ -3780,10 +4165,6 @@ export class PipelineEngineService {
           : excludeUsernames
             ? new Set([excludeUsernames])
             : new Set<string>();
-    const filtered = excluded.size > 0
-      ? kaggleAccounts.filter((a) => !excluded.has(a.username))
-      : [...kaggleAccounts];
-    const candidates = filtered.length > 0 ? filtered : [...kaggleAccounts];
 
     const usageMap: Record<string, number> = {};
     try {
@@ -3805,17 +4186,47 @@ export class PipelineEngineService {
       }
     } catch {}
 
-    const nowMs = Date.now();
-    candidates.sort((a, b) => {
-      const aFull = (usageMap[a.username] || 0) >= KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT ? 1 : 0;
-      const bFull = (usageMap[b.username] || 0) >= KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT ? 1 : 0;
-      if (aFull !== bFull) return aFull - bFull;
-      const aStalled = (this.kaggleQueuedStallCooldownUntil.get(a.username) || 0) > nowMs ? 1 : 0;
-      const bStalled = (this.kaggleQueuedStallCooldownUntil.get(b.username) || 0) > nowMs ? 1 : 0;
-      if (aStalled !== bStalled) return aStalled - bStalled;
-      return (usageMap[a.username] || 0) - (usageMap[b.username] || 0);
+    // Prefer healthy accounts under slot limit in round-robin order; if all healthy accounts are busy,
+    // still pick the least-loaded healthy account rather than touching a degraded account.
+    const primary = kaggleHealthMonitor.selectNextHealthyAccount({
+      accounts: kaggleAccounts,
+      usageMap,
+      queuedStallCooldownUntil: this.kaggleQueuedStallCooldownUntil,
+      excludeUsernames: excluded,
+      maxTasksPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+      enforceSlotLimit: true,
+      allowQueuedStallFallback: true,
+      advanceCursor: true,
     });
-    return candidates[0];
+    if (primary.account) return primary.account;
+
+    const overflow = kaggleHealthMonitor.selectNextHealthyAccount({
+      accounts: kaggleAccounts,
+      usageMap,
+      queuedStallCooldownUntil: this.kaggleQueuedStallCooldownUntil,
+      excludeUsernames: excluded,
+      maxTasksPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+      enforceSlotLimit: false,
+      allowQueuedStallFallback: true,
+      advanceCursor: true,
+    });
+    if (overflow.account) return overflow.account;
+
+    // If exclusions eliminated all healthy accounts, try without exclusions only if healthy accounts exist
+    if (excluded.size > 0) {
+      const fallbackAnyHealthy = kaggleHealthMonitor.selectNextHealthyAccount({
+        accounts: kaggleAccounts,
+        usageMap,
+        queuedStallCooldownUntil: this.kaggleQueuedStallCooldownUntil,
+        maxTasksPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
+        enforceSlotLimit: false,
+        allowQueuedStallFallback: true,
+        advanceCursor: true,
+      });
+      if (fallbackAnyHealthy.account) return fallbackAnyHealthy.account;
+    }
+
+    throw new Error("All configured Kaggle accounts are currently degraded");
   }
 
   private static async selectAlternateKaggleAccount(
@@ -3828,9 +4239,15 @@ export class PipelineEngineService {
         : Array.isArray(excludeUsernames)
           ? new Set(excludeUsernames)
           : new Set([excludeUsernames]);
-    const candidates = kaggleAccounts.filter((a) => !excluded.has(a.username));
-    if (candidates.length === 0) return null;
-    return await this.selectLeastLoadedKaggleAccount(excluded);
+    const healthyCandidates = kaggleAccounts.filter(
+      (a) => !excluded.has(a.username) && !kaggleHealthMonitor.isAccountDegraded(a.username),
+    );
+    if (healthyCandidates.length === 0) return null;
+    try {
+      return await this.selectLeastLoadedKaggleAccount(excluded);
+    } catch {
+      return null;
+    }
   }
 
   private static generateBatchDatasetSlug(batchId: number): string {
@@ -3923,11 +4340,31 @@ export class PipelineEngineService {
         throw new Error(`Batch #${batchId} not found`);
       }
 
+      await kaggleHealthMonitor.ensureInitialCheck();
+
       const assignedAccount = batch.kaggleUsername
         ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
         : null;
-      const accountRetired = Boolean(batch.kaggleUsername && !assignedAccount);
-      let account = assignedAccount || (await this.selectLeastLoadedKaggleAccount());
+      const assignedDegraded = Boolean(
+        assignedAccount && kaggleHealthMonitor.isAccountDegraded(assignedAccount.username),
+      );
+      const accountRetired = Boolean((batch.kaggleUsername && !assignedAccount) || assignedDegraded);
+
+      if (kaggleHealthMonitor.areAllAccountsDegraded()) {
+        const msg = "All Kaggle accounts are currently degraded; releasing batch jobs to staged for On-VM CPU fallback";
+        await this.handleBatchFailure(batchId, msg, { preserveJobAttempts: true });
+        return {
+          skipped: true,
+          empty: true,
+          datasetSlug: batch.datasetSlug || "",
+          kernelSlug: batch.kernelSlug || "",
+          kaggleUsername: batch.kaggleUsername || "",
+        };
+      }
+
+      let account = !accountRetired && assignedAccount
+        ? assignedAccount
+        : await this.selectLeastLoadedKaggleAccount();
 
       if (batch.status === "completed") {
         return {
@@ -3948,7 +4385,7 @@ export class PipelineEngineService {
       if (accountRetired) {
         log.warn(
           "PipelineEngine",
-          `Batch #${batchId}: Previous Kaggle account @${batch.kaggleUsername} is no longer in KAGGLE_ACCOUNTS; migrating to @${account.username} with fresh dataset & kernel slugs.`,
+          `Batch #${batchId}: Previous Kaggle account @${batch.kaggleUsername} is ${assignedDegraded ? "DEGRADED" : "no longer in KAGGLE_ACCOUNTS"}; migrating to healthy @${account.username} with fresh dataset & kernel slugs.`,
         );
       }
 
@@ -4056,15 +4493,19 @@ export class PipelineEngineService {
           account.key,
           touchHeartbeat,
         );
+        this.reportKaggleRuntimeSuccess(account.username);
       } catch (uploadErr: any) {
         const prevAccount = account;
         const prevDatasetSlug = activeDatasetSlug;
-        await this.cleanupKaggleBatchResources(
-          videoManager,
-          prevAccount,
-          { datasetSlug: prevDatasetSlug },
-          `batch #${batchId} upload failure on @${prevAccount.username}`,
-        );
+        this.reportKaggleRuntimeError(prevAccount.username, uploadErr);
+        if (!kaggleHealthMonitor.isAccountDegraded(prevAccount.username)) {
+          await this.cleanupKaggleBatchResources(
+            videoManager,
+            prevAccount,
+            { datasetSlug: prevDatasetSlug },
+            `batch #${batchId} upload failure on @${prevAccount.username}`,
+          );
+        }
 
         const altAccount = await this.selectAlternateKaggleAccount(prevAccount.username);
         if (!altAccount) {
@@ -4079,7 +4520,7 @@ export class PipelineEngineService {
         const altKernelSlug = this.generateBatchKernelSlug(batchId);
         log.warn(
           "PipelineEngine",
-          `Batch #${batchId}: Dataset upload failed on @${prevAccount.username} (${uploadErr?.message || uploadErr}). Rotating to alternate Kaggle account @${altAccount.username} with fresh slug '${altDatasetSlug}'...`,
+          `Batch #${batchId}: Dataset upload failed on @${prevAccount.username} (${uploadErr?.message || uploadErr}). Rotating to alternate healthy Kaggle account @${altAccount.username} with fresh slug '${altDatasetSlug}'...`,
         );
         account = altAccount;
         activeDatasetSlug = altDatasetSlug;
@@ -4104,13 +4545,17 @@ export class PipelineEngineService {
             account.key,
             touchHeartbeat,
           );
+          this.reportKaggleRuntimeSuccess(account.username);
         } catch (altUploadErr: any) {
-          await this.cleanupKaggleBatchResources(
-            videoManager,
-            account,
-            { datasetSlug: activeDatasetSlug },
-            `batch #${batchId} fallback upload failure on @${account.username}`,
-          );
+          this.reportKaggleRuntimeError(account.username, altUploadErr);
+          if (!kaggleHealthMonitor.isAccountDegraded(account.username)) {
+            await this.cleanupKaggleBatchResources(
+              videoManager,
+              account,
+              { datasetSlug: activeDatasetSlug },
+              `batch #${batchId} fallback upload failure on @${account.username}`,
+            );
+          }
           await db
             .update(schema.pipelineBatch)
             .set({ datasetSlug: null, kernelSlug: null, heartbeatAt: new Date(), updatedAt: new Date() })
@@ -4222,8 +4667,13 @@ export class PipelineEngineService {
       const assignedAccount = batch.kaggleUsername
         ? this.findConfiguredKaggleAccount(batch.kaggleUsername)
         : null;
-      const accountRetired = Boolean(batch.kaggleUsername && !assignedAccount);
-      let account = assignedAccount || (await this.selectLeastLoadedKaggleAccount());
+      const assignedDegraded = Boolean(
+        assignedAccount && kaggleHealthMonitor.isAccountDegraded(assignedAccount.username),
+      );
+      const accountRetired = Boolean((batch.kaggleUsername && !assignedAccount) || assignedDegraded);
+      let account = !accountRetired && assignedAccount
+        ? assignedAccount
+        : await this.selectLeastLoadedKaggleAccount();
       let activeDatasetSlug = accountRetired ? "" : batch.datasetSlug || "";
       let activeKernelSlug = accountRetired
         ? this.generateBatchKernelSlug(batchId)
@@ -4234,7 +4684,7 @@ export class PipelineEngineService {
       if (accountRetired) {
         log.warn(
           "PipelineEngine",
-          `Batch #${batchId} push: Kaggle account @${batch.kaggleUsername} was removed from KAGGLE_ACCOUNTS; uploading fresh dataset & kernel on @${account.username}...`,
+          `Batch #${batchId} push: Kaggle account @${batch.kaggleUsername} is ${assignedDegraded ? "DEGRADED" : "no longer in KAGGLE_ACCOUNTS"}; uploading fresh dataset & kernel on healthy @${account.username}...`,
         );
       }
 
@@ -4324,6 +4774,7 @@ export class PipelineEngineService {
           account.key,
           touchHeartbeat,
         );
+        this.reportKaggleRuntimeSuccess(account.username);
       } catch (pushErr: any) {
         const triedUsernames = new Set<string>([account.username]);
         const failureSummary: string[] = [`@${account.username} (${pushErr?.message || pushErr})`];
@@ -4333,18 +4784,21 @@ export class PipelineEngineService {
           if (/maximum batch (?:cpu|gpu) session count|concurrency limit|quota exceeded/i.test(msg)) {
             this.markKaggleAccountQueueStalled(uname);
           }
+          this.reportKaggleRuntimeError(uname, errObj);
         };
 
         markIfSessionLimit(account.username, pushErr);
 
         // Immediately delete BOTH the failed/draft notebook and its dataset on the previous account
         // so we never leak 200 GB storage or duplicate datasets across account rotations!
-        await this.cleanupKaggleBatchResources(
-          videoManager,
-          account,
-          { kernelSlug: activeKernelSlug, datasetSlug: activeDatasetSlug },
-          `batch #${batchId} kernel push failed on @${account.username}`,
-        );
+        if (!kaggleHealthMonitor.isAccountDegraded(account.username)) {
+          await this.cleanupKaggleBatchResources(
+            videoManager,
+            account,
+            { kernelSlug: activeKernelSlug, datasetSlug: activeDatasetSlug },
+            `batch #${batchId} kernel push failed on @${account.username}`,
+          );
+        }
 
         let pushedOnAlternate = false;
         const maxFallbackAccounts = 2;
@@ -4531,11 +4985,20 @@ export class PipelineEngineService {
     }
 
     if (kStatus.state === "failed" || kStatus.state === "not_found") {
-      const logSnippet = await videoManager.fetchKernelErrorSnippet(
-        kernelSlug,
-        account.username,
-        account.key,
-      );
+      if (kStatus.rawStatus === "auth_or_permission_error") {
+        kaggleHealthMonitor.markDegraded(
+          account.username,
+          kStatus.failureMessage || "HTTP 401/403 authentication error during kernel status poll",
+          extractHttpStatusFromError(kStatus.failureMessage),
+        );
+      }
+      const logSnippet = kStatus.rawStatus === "auth_or_permission_error"
+        ? ""
+        : await videoManager.fetchKernelErrorSnippet(
+            kernelSlug,
+            account.username,
+            account.key,
+          );
       const detail = [
         `Kaggle kernel '${kernelSlug}' finished with status '${kStatus.rawStatus}'`,
         kStatus.failureMessage ? `(${kStatus.failureMessage})` : "",
@@ -4743,7 +5206,7 @@ export class PipelineEngineService {
       errorMsg.includes("account_rotated") ||
       errorMsg.includes("removed from KAGGLE_ACCOUNTS");
     const isTransientKaggleInfraError =
-      /maximum batch (?:cpu|gpu) session count|concurrency limit|stuck in 'queued'|rate limit|http 429|temporarily unavailable|dataset upload interrupted|fetch failed|econnreset|etimedout/i.test(
+      /maximum batch (?:cpu|gpu) session count|concurrency limit|stuck in 'queued'|rate limit|http 429|http 401|http 403|unauthenticated|auth_or_permission_error|currently degraded|temporarily unavailable|dataset upload interrupted|fetch failed|econnreset|etimedout/i.test(
         errorMsg,
       );
     const preserveJobAttempts = Boolean(
@@ -4751,7 +5214,7 @@ export class PipelineEngineService {
     );
 
     if (!this.isBatchVmRemux(batch)) {
-      if (configuredAccount) {
+      if (configuredAccount && !kaggleHealthMonitor.isAccountDegraded(configuredAccount.username)) {
         const videoManager = new VideoEncodingManager();
         try {
           await this.cleanupKaggleBatchResources(
@@ -4764,7 +5227,7 @@ export class PipelineEngineService {
       } else if (batch.kaggleUsername && (batch.kernelSlug || batch.datasetSlug)) {
         log.info(
           "Kaggle:Cleanup",
-          `Skipping Kaggle cleanup for failed Batch #${batchId}: account @${batch.kaggleUsername} is no longer configured in KAGGLE_ACCOUNTS.`,
+          `Skipping Kaggle cleanup for failed Batch #${batchId}: account @${batch.kaggleUsername} is ${configuredAccount ? "currently degraded" : "no longer configured in KAGGLE_ACCOUNTS"}.`,
         );
       }
     }
@@ -4817,6 +5280,12 @@ export class PipelineEngineService {
           })
           .where(eq(schema.pipelineJob.id, job.id));
       }
+    }
+
+    if (kaggleHealthMonitor.areAllAccountsDegraded() && KIRA_VM_CPU_FALLBACK_ENABLED) {
+      setImmediate(() => {
+        this.drainVmCpuFallbackQueue().catch(() => {});
+      });
     }
   }
 
@@ -5161,12 +5630,15 @@ export class PipelineEngineService {
             }
           }
         } else {
-          // Unbatched job in 'encoding' (Pipeline 1 VM Remux)
-          const isActivelyRemuxing = this.activeVmRemuxJobIds.has(job.id);
+          // Unbatched job in 'encoding' (Pipeline 1 VM Remux OR On-VM CPU Fallback)
+          const isActivelyRunningOnVm =
+            this.activeVmRemuxJobIds.has(job.id) ||
+            this.activeVmCpuFallbackJobIds.has(job.id);
           const isStaleJob = !job.heartbeatAt || job.heartbeatAt < twoMinsAgo;
 
-          if (!isActivelyRemuxing && (options.liveKaggleCheck || isStaleJob)) {
+          if (!isActivelyRunningOnVm && (options.liveKaggleCheck || isStaleJob)) {
             const hasStaged = this.hasValidStagedFiles(job);
+            const workerLabel = this.isJobVmRemux(job) ? "VM remux" : "VM CPU fallback";
             await db
               .update(schema.pipelineJob)
               .set({
@@ -5174,14 +5646,14 @@ export class PipelineEngineService {
                 batchId: null,
                 stagedFilePath: hasStaged ? job.stagedFilePath : null,
                 lastError: hasStaged
-                  ? "Recovered from interrupted VM remux slot; re-staged"
-                  : "Staged file missing after interrupted VM remux; re-queued for discovery",
+                  ? `Recovered from interrupted ${workerLabel} slot; re-staged`
+                  : `Staged file missing after interrupted ${workerLabel}; re-queued for discovery`,
                 heartbeatAt: new Date(),
                 updatedAt: new Date(),
               })
               .where(eq(schema.pipelineJob.id, job.id));
             reconciledJobs++;
-            details.push(`Job #${job.id}: recovered unbatched VM Remux job -> '${hasStaged ? "staged" : "queued"}'`);
+            details.push(`Job #${job.id}: recovered unbatched ${workerLabel} job -> '${hasStaged ? "staged" : "queued"}'`);
           }
         }
       }
@@ -5389,9 +5861,9 @@ export class PipelineEngineService {
             let parsedJobIdFromName: number | null = matched?.jobId ?? null;
 
             if (!matched) {
-              // Try inferring Job ID from filename/dir pattern: job_123_ep1_1080p_..., staged_123_1080p_..., vm_remux_123_..., vm_remux_job_123_...
+              // Try inferring Job ID from filename/dir pattern: job_123_ep1_1080p_..., staged_123_1080p_..., vm_remux_123_..., vm_cpu_fallback_123_...
               const m = entry.name.match(
-                /^(?:job|staged|vm_remux(?:_job)?)_(\d+)(?:_ep(\d+))?(?:_(1080p|720p|480p))?/i,
+                /^(?:job|staged|vm_remux(?:_job)?|vm_cpu_fallback)_(\d+)(?:_ep(\d+))?(?:_(1080p|720p|480p))?/i,
               );
               if (m) {
                 const parsedJobId = parseInt(m[1], 10);
@@ -5408,12 +5880,13 @@ export class PipelineEngineService {
                 }
                 const inProcessForJob =
                   this.activeVmRemuxJobIds.has(parsedJobId) ||
+                  this.activeVmCpuFallbackJobIds.has(parsedJobId) ||
                   this.activeDiscoveringJobIds.has(parsedJobId) ||
                   this.storedSourceDownload?.jobId === parsedJobId;
                 if (
                   inProcessForJob ||
                   (entry.isDirectory() &&
-                    /^vm_remux_/i.test(entry.name) &&
+                    /^(?:vm_remux|vm_cpu_fallback)_/i.test(entry.name) &&
                     ["downloading", "encoding", "staged", "failed"].includes(jInfo?.jobStatus || ""))
                 ) {
                   isActiveTempWorkDir = true;
@@ -5430,6 +5903,7 @@ export class PipelineEngineService {
             const inProcessOwner = Boolean(
               parsedJobIdFromName != null &&
                 (this.activeVmRemuxJobIds.has(parsedJobIdFromName) ||
+                  this.activeVmCpuFallbackJobIds.has(parsedJobIdFromName) ||
                   this.activeDiscoveringJobIds.has(parsedJobIdFromName) ||
                   this.storedSourceDownload?.jobId === parsedJobIdFromName),
             );
@@ -5529,6 +6003,7 @@ export class PipelineEngineService {
         if (
           file.jobId != null &&
           (this.activeVmRemuxJobIds.has(file.jobId) ||
+            this.activeVmCpuFallbackJobIds.has(file.jobId) ||
             this.activeDiscoveringJobIds.has(file.jobId) ||
             this.storedSourceDownload?.jobId === file.jobId)
         ) {
@@ -5558,6 +6033,7 @@ export class PipelineEngineService {
             if (
               this.activeDiscoveringJobIds.has(j.id) ||
               this.activeVmRemuxJobIds.has(j.id) ||
+              this.activeVmCpuFallbackJobIds.has(j.id) ||
               this.storedSourceDownload?.jobId === j.id
             ) {
               continue;
@@ -5767,6 +6243,9 @@ export class PipelineEngineService {
       let skippedLiveRunning = 0;
 
       for (const acc of kaggleAccounts) {
+        if (kaggleHealthMonitor.isAccountDegraded(acc.username)) {
+          continue;
+        }
         const datasets = await videoManager.listUserDatasets(acc.username, acc.key, 15);
         const kernelsRaw: { slug: string; lastRunTime: string }[] = [];
         for (let page = 1; page <= 5; page++) {
@@ -6194,7 +6673,7 @@ export class PipelineEngineService {
       };
     });
 
-    // Include active 2-at-a-time VM Remux jobs (which run without batching) in live activeBatches telemetry
+    // Include active 2-at-a-time VM Remux jobs AND active On-VM CPU Fallback jobs in live activeBatches telemetry
     for (const vmJob of activeUnbatchedVmJobs) {
       if (this.isJobVmRemux(vmJob)) {
         activeBatches.push({
@@ -6213,6 +6692,23 @@ export class PipelineEngineService {
           heartbeatAt: vmJob.heartbeatAt.toISOString(),
           lastError: vmJob.lastError || null,
         });
+      } else {
+        activeBatches.push({
+          id: vmJob.id,
+          status: "kernel_running",
+          pipelineType: "kaggle_gpu",
+          mode: "kaggle_gpu",
+          kaggleUsername: "local-vm-cpu",
+          datasetSlug: "vm-cpu-fallback",
+          kernelSlug: `Job #${vmJob.id} • Ep ${vmJob.episodeNumber} (VM CPU Fallback libx264)`,
+          jobCount: 1,
+          totalBytes: Number(vmJob.sizeBytes || 0),
+          elapsedSeconds: vmJob.stagedAt
+            ? Math.max(1, Math.floor((Date.now() - vmJob.stagedAt.getTime()) / 1000))
+            : 1,
+          heartbeatAt: vmJob.heartbeatAt.toISOString(),
+          lastError: vmJob.lastError || null,
+        });
       }
     }
 
@@ -6221,7 +6717,13 @@ export class PipelineEngineService {
       activeUnbatchedVmJobs.filter((j) => this.isJobVmRemux(j)).length,
       activeBatches.filter((b) => b.mode === "vm_remux").length,
     );
-    const gpuActiveBatches = activeBatches.filter((b) => b.mode === "kaggle_gpu");
+    const vmCpuFallbackActiveCount = Math.max(
+      this.activeVmCpuFallbackJobIds.size,
+      activeUnbatchedVmJobs.filter((j) => !this.isJobVmRemux(j)).length,
+    );
+    const gpuActiveBatches = activeBatches.filter(
+      (b) => b.mode === "kaggle_gpu" && b.kaggleUsername !== "local-vm-cpu",
+    );
 
     const queueMap: Record<string, number> = {};
     let total = 0;
@@ -6232,9 +6734,14 @@ export class PipelineEngineService {
     }
 
     const { kaggleAccounts, hfAccounts } = loadAccountsFromEnv();
+    const healthSummary = kaggleHealthMonitor.getSummary(kaggleAccounts);
+    const nowMs = Date.now();
 
     const kaggleAccountStatus = kaggleAccounts.map((a) => {
       const activeTasks = activeBatchRows.filter((b) => b.kaggleUsername === a.username).length;
+      const healthRec = kaggleHealthMonitor.getAccountRecord(a.username);
+      const stallUntil = this.kaggleQueuedStallCooldownUntil.get(a.username) || 0;
+      const inQueuedStallCooldown = stallUntil > nowMs;
       return {
         username: a.username,
         activeTasks,
@@ -6244,10 +6751,30 @@ export class PipelineEngineService {
           { length: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT },
           (_, idx) => activeTasks >= idx + 1,
         ),
+        health: healthRec.health,
+        healthy: healthRec.healthy,
+        degradedReason: healthRec.reason,
+        lastCheckedAt: healthRec.lastCheckedAt,
+        lastHealthyAt: healthRec.lastHealthyAt,
+        degradedSince: healthRec.degradedSince,
+        consecutiveFailures: healthRec.consecutiveFailures,
+        inQueuedStallCooldown,
+        cooldownUntil: inQueuedStallCooldown ? new Date(stallUntil).toISOString() : null,
       };
     });
 
-    const maxConcurrentBatches = Math.max(2, kaggleAccounts.length * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT);
+    const vmProfile = inspectVmCapability();
+    const vmGate = evaluateVmCpuFallbackGate(vmProfile, {
+      activeVmCpuFallbackCount: vmCpuFallbackActiveCount,
+      activeVmRemuxCount: vmActiveCount,
+      nextAllowedAt: this.vmCpuFallbackNextAllowedAt,
+      nowMs,
+    });
+    const allKaggleDegraded = healthSummary.allDegraded;
+    const healthyKaggleSlots = healthSummary.healthyCount * KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT;
+    const maxConcurrentBatches = allKaggleDegraded
+      ? 0
+      : Math.max(KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT, healthyKaggleSlots);
     const effectiveStagedBytes = Math.max(windowStats.totalBytes, this.getActualStagingDiskBytes());
     const policy = this.getExecutionPolicy();
 
@@ -6259,12 +6786,47 @@ export class PipelineEngineService {
         active: gpuActiveBatches.length,
         max: maxConcurrentBatches,
         accountsCount: kaggleAccounts.length,
+        healthyAccountsCount: healthSummary.healthyCount,
+        degradedAccountsCount: healthSummary.degradedCount,
+        allKaggleDegraded,
         maxPerAccount: KAGGLE_MAX_NOTEBOOKS_PER_ACCOUNT,
         computeMode: KAGGLE_COMPUTE_MODE,
         x264Preset: KAGGLE_CPU_X264_PRESET,
         vmActive: Math.min(KIRA_VM_MAX_CONCURRENT_BATCHES, vmActiveCount),
         vmMax: KIRA_VM_MAX_CONCURRENT_BATCHES,
+        vmCpuFallbackActive: Math.min(vmProfile.maxConcurrentJobs, vmCpuFallbackActiveCount),
+        vmCpuFallbackMax: vmProfile.maxConcurrentJobs,
         discoveryConcurrency: KIRA_DISCOVERY_CONCURRENCY,
+      },
+      vmCpuFallback: {
+        enabled: vmProfile.enabled,
+        active: vmProfile.enabled && allKaggleDegraded,
+        activeJobs: vmCpuFallbackActiveCount,
+        maxConcurrentJobs: vmProfile.maxConcurrentJobs,
+        cpuCores: vmProfile.cpuCores,
+        cpuModel: vmProfile.cpuModel,
+        totalMemBytes: vmProfile.totalMemBytes,
+        availableMemBytes: vmProfile.availableMemBytes,
+        loadAvg1m: vmProfile.loadAvg1m,
+        loadRatio: vmProfile.loadRatio,
+        maxLoadRatio: vmProfile.maxLoadRatio,
+        threadsPerEncode: vmProfile.threadsPerEncode,
+        x264Preset: vmProfile.x264Preset,
+        cooldownSeconds: Math.round(vmProfile.cooldownMs / 1000),
+        nextAllowedAt:
+          this.vmCpuFallbackNextAllowedAt > nowMs
+            ? new Date(this.vmCpuFallbackNextAllowedAt).toISOString()
+            : null,
+        canStartNow: vmGate.allowed,
+        throttleReason: vmGate.reason,
+      },
+      kaggleHealth: {
+        healthyCount: healthSummary.healthyCount,
+        degradedCount: healthSummary.degradedCount,
+        totalCount: healthSummary.totalCount,
+        allDegraded: allKaggleDegraded,
+        lastPollAt: healthSummary.lastPollAt,
+        pollIntervalSeconds: healthSummary.pollIntervalSeconds,
       },
       queue: {
         queued: queueMap["queued"] || 0,

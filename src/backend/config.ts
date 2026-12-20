@@ -111,11 +111,47 @@ export const KAGGLE_MAX_QUEUED_MINUTES = Math.max(
 export const KAGGLE_QUEUED_STALL_COOLDOWN_MS =
   Math.max(5, parseInt(process.env.KAGGLE_QUEUED_STALL_COOLDOWN_MIN || "30", 10)) * 60 * 1000;
 
+// ── Kaggle Health Polling Configuration ───────────────────────
+export const KAGGLE_HEALTH_POLL_INTERVAL_MS =
+  Math.max(30, parseInt(process.env.KAGGLE_HEALTH_POLL_INTERVAL_SEC || "300", 10)) * 1000;
+export const KAGGLE_HEALTH_PROBE_TIMEOUT_MS =
+  Math.max(5, parseInt(process.env.KAGGLE_HEALTH_PROBE_TIMEOUT_SEC || "15", 10)) * 1000;
+
 // ── Pipeline 1: Local VM Direct-Remux Batch Guardrails (H.264 Container + Audio Copy/Convert) ──
 export const KIRA_VM_MAX_CONCURRENT_BATCHES = Math.max(1, parseInt(process.env.KIRA_VM_MAX_CONCURRENT_BATCHES || "2", 10));
 export const KIRA_VM_BATCH_MAX_ITEMS = Math.max(1, parseInt(process.env.KIRA_VM_BATCH_MAX_ITEMS || "8", 10));
 export const KIRA_VM_BATCH_SAFE_MAX_BYTES = Math.floor(Math.max(2, parseInt(process.env.KIRA_VM_BATCH_MAX_GB || "12", 10)) * 1024 * 1024 * 1024);
 export const KIRA_VM_FFMPEG_THREADS = Math.max(1, parseInt(process.env.KIRA_VM_FFMPEG_THREADS || "2", 10));
+
+// ── Automatic On-VM CPU Fallback (Activated ONLY when ALL Kaggle accounts are degraded/unavailable) ──
+export const KIRA_VM_CPU_FALLBACK_ENABLED =
+  (process.env.KIRA_VM_CPU_FALLBACK_ENABLED || "true").trim().toLowerCase() !== "false";
+export const KIRA_VM_CPU_FALLBACK_MAX_LOAD_RATIO = Math.min(
+  0.95,
+  Math.max(0.25, parseFloat(process.env.KIRA_VM_CPU_FALLBACK_MAX_LOAD_RATIO || "0.75") || 0.75),
+);
+export const KIRA_VM_CPU_FALLBACK_COOLDOWN_SEC_OVERRIDE = (() => {
+  const raw = (process.env.KIRA_VM_CPU_FALLBACK_COOLDOWN_SEC || "").trim();
+  if (!raw) return null;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+})();
+export const KIRA_VM_CPU_FALLBACK_THREADS_OVERRIDE = (() => {
+  const raw = (process.env.KIRA_VM_CPU_FALLBACK_THREADS || "").trim();
+  if (!raw) return null;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+})();
+export const KIRA_VM_CPU_FALLBACK_PRESET_OVERRIDE = (() => {
+  const raw = (process.env.KIRA_VM_CPU_FALLBACK_PRESET || "").trim();
+  return raw && /^[a-z0-9_-]+$/i.test(raw) ? raw : null;
+})();
+export const KIRA_VM_CPU_FALLBACK_MIN_FREE_MEM_MB_OVERRIDE = (() => {
+  const raw = (process.env.KIRA_VM_CPU_FALLBACK_MIN_FREE_MEM_MB || "").trim();
+  if (!raw) return null;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 128 ? parsed : null;
+})();
 
 export function getMaxConcurrentBatches(): number {
   const { kaggleAccounts } = loadAccountsFromEnv();

@@ -104,8 +104,8 @@ export default function App() {
               <div className="resource-row"><span><HardDrive size={16} /> Staging space</span><strong>{stats ? `${gb(stats.storage.stagedBytes)} / ${gb(stats.storage.maxStagingBytes)} GB` : "—"}</strong></div>
               <progress aria-label="Staging space used" value={capacity} max={100} />
               <div className="resource-row"><span><Cpu size={16} /> Local workers</span><strong>{stats ? `${stats.concurrency.vmActive ?? 0} / ${stats.concurrency.vmMax ?? 2}` : "—"}</strong></div>
-              <div className="resource-row"><span><Cloud size={16} /> {kaggleLabel} slots</span><strong>{stats ? `${stats.concurrency.active} / ${stats.concurrency.max}` : "—"}</strong></div>
-              <div className="resource-footer">{stats?.engine.pendingCallbacks ? `${stats.engine.pendingCallbacks} delivery callback(s) awaiting retry` : stats ? `${stats.concurrency.accountsCount} Kaggle account(s) · ${isGpuMode ? "Dual-T4 NVENC" : `libx264 (${stats.concurrency.x264Preset || "faster"})`}` : "Storage and worker availability at a glance"}</div>
+              <div className="resource-row"><span><Cloud size={16} /> {kaggleLabel} slots</span><strong>{stats ? (stats.kaggleHealth?.allDegraded ? `0 / 0 (VM CPU ${stats.vmCpuFallback?.activeJobs ?? 0}/${stats.vmCpuFallback?.maxConcurrentJobs ?? 1})` : `${stats.concurrency.active} / ${stats.concurrency.max}`) : "—"}</strong></div>
+              <div className="resource-footer">{stats?.engine.pendingCallbacks ? `${stats.engine.pendingCallbacks} delivery callback(s) awaiting retry` : stats?.kaggleHealth?.allDegraded ? `All Kaggle accounts degraded · On-VM CPU fallback (${stats.vmCpuFallback?.threadsPerEncode ?? 2}T ${stats.vmCpuFallback?.x264Preset ?? "veryfast"})` : stats ? `${stats.kaggleHealth?.healthyCount ?? stats.concurrency.accountsCount}/${stats.concurrency.accountsCount} Kaggle healthy · ${isGpuMode ? "Dual-T4 NVENC" : `libx264 (${stats.concurrency.x264Preset || "faster"})`}` : "Storage and worker availability at a glance"}</div>
             </section>
           </div>
           <JobTable compact computeMode={computeMode} onOpenEnqueue={() => setModal("enqueue")} onNotice={showNotice} onViewAll={() => showJobs("all")} />
@@ -128,7 +128,7 @@ export default function App() {
     {busy && <div className="action-progress" role="status"><Loader2 size={15} className="animate-spin" /> Working…</div>}
     <Suspense fallback={<div className="action-progress" role="status">Opening…</div>}>
     {modal === "enqueue" && <EnqueueModal isOpen={modal === "enqueue"} onClose={() => setModal(null)} onSuccess={(msg) => showNotice(msg || "Episodes added to the discovery queue.")} />}
-    {modal === "kaggle" && <KaggleAccountsModal isOpen={modal === "kaggle"} onClose={() => setModal(null)} stats={stats} />}
+    {modal === "kaggle" && <KaggleAccountsModal isOpen={modal === "kaggle"} onClose={() => setModal(null)} stats={stats} onNotice={showNotice} />}
     {modal === "hf" && <HuggingFaceModal isOpen={modal === "hf"} onClose={() => setModal(null)} stats={stats} />}
     {modal === "staging" && <StagingExplorerModal isOpen={modal === "staging"} onClose={() => setModal(null)} onNotice={showNotice} />}
     </Suspense>

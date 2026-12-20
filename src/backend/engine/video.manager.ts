@@ -3,7 +3,7 @@ import os from "os";
 import path from "path";
 import crypto from "crypto";
 import https from "https";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import type {
   KaggleAccount,
@@ -15,6 +15,7 @@ import type {
   KiraBatchHfRecord,
   VideoResolutionQuality,
 } from "./types.js";
+import type { VmCpuFallbackProfile } from "./vm-cpu-fallback.js";
 import { inspectMkvStreamsSync } from "./subtitles.manager.js";
 import {
   loadAccountsFromEnv,
@@ -501,6 +502,579 @@ export class VideoEncodingManager {
     } catch (err) {
       // Keep converted files and destinations until DB completion or explicit deletion.
       log.warn("VM:Remux", `Job #${jobId}: retaining checkpoint for retry in ${workDir}`);
+      throw err;
+    }
+  }
+
+  private static vmFfmpegCapsPromise: Promise<{
+    hasLibdav1d: boolean;
+    hasFdkAac: boolean;
+    hasFpsMode: boolean;
+    hasDrawtext: boolean;
+    systemFontPath: string | null;
+    hasIonice: boolean;
+  }> | null = null;
+
+  private static detectVmFfmpegCapabilities() {
+    if (!this.vmFfmpegCapsPromise) {
+      this.vmFfmpegCapsPromise = (async () => {
+        let hasLibdav1d = false;
+        let hasFdkAac = false;
+        let hasFpsMode = false;
+        let hasDrawtext = false;
+        let hasIonice = false;
+
+        try {
+          const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-decoders"], { timeout: 10_000 });
+          hasLibdav1d = stdout.includes("libdav1d");
+        } catch {}
+        try {
+          const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-encoders"], { timeout: 10_000 });
+          hasFdkAac = stdout.includes("libfdk_aac");
+        } catch {}
+        try {
+          const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-filters"], { timeout: 10_000 });
+          hasDrawtext = /\bdrawtext\b/.test(stdout);
+        } catch {}
+        try {
+          const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-h", "full"], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
+          hasFpsMode = stdout.includes("fps_mode");
+        } catch {}
+
+        if (process.platform === "linux") {
+          try {
+            await execFileAsync("ionice", ["--version"], { timeout: 5_000 });
+            hasIonice = true;
+          } catch {}
+        }
+
+        const fontCandidates = [
+          "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+          "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+          "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+          "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ];
+        let systemFontPath: string | null = null;
+        for (const f of fontCandidates) {
+          if (fs.existsSync(f)) {
+            systemFontPath = f;
+            break;
+          }
+        }
+
+        return { hasLibdav1d, hasFdkAac, hasFpsMode, hasDrawtext, systemFontPath, hasIonice };
+      })();
+    }
+    return this.vmFfmpegCapsPromise;
+  }
+
+  /**
+   * Runs FFmpeg at lowest OS CPU & I/O priority (nice -n 19, ionice -c 3 on Linux)
+   * with continuously drained pipes so long encodes never hit maxBuffer or starve VM services.
+   */
+  private async runLowPriorityFfmpeg(
+    ffArgs: string[],
+    options: { timeoutMs?: number; hasIonice?: boolean } = {},
+  ): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 7_200_000; // 2 hours per quality encode
+    let cmd = "ffmpeg";
+    let args = ffArgs;
+
+    if (process.platform === "linux") {
+      if (options.hasIonice) {
+        cmd = "ionice";
+        args = ["-c", "3", "nice", "-n", "19", "ffmpeg", ...ffArgs];
+      } else {
+        cmd = "nice";
+        args = ["-n", "19", "ffmpeg", ...ffArgs];
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(cmd, args, {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderrTail = "";
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, timeoutMs);
+
+      child.stdout?.on("data", () => {
+        // Drain stdout to prevent pipe stall
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString()).slice(-8192);
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (code === 0 && !timedOut) {
+          resolve();
+          return;
+        }
+        const tail = stderrTail.trim().split(/\r?\n/).slice(-8).join(" | ").slice(-600);
+        reject(
+          new Error(
+            timedOut
+              ? `VM CPU FFmpeg timed out after ${Math.round(timeoutMs / 60_000)}m${tail ? `: ${tail}` : ""}`
+              : `VM CPU FFmpeg exited with ${code ?? signal}${tail ? `: ${tail}` : ""}`,
+          ),
+        );
+      });
+    });
+  }
+
+  private async probeInputVideoForVmEncode(filepath: string): Promise<{
+    width: number;
+    height: number;
+    fps: string;
+    codec: string;
+    pixFmt: string;
+  }> {
+    try {
+      const { stdout } = await execFileAsync(
+        "ffprobe",
+        [
+          "-v", "quiet",
+          "-analyzeduration", "50M",
+          "-probesize", "25M",
+          "-select_streams", "v:0",
+          "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,codec_name,pix_fmt",
+          "-of", "json",
+          filepath,
+        ],
+        { timeout: 30_000 },
+      );
+      const parsed = JSON.parse(stdout);
+      const st = parsed?.streams?.[0] || {};
+      const width = Number(st.width) || 1920;
+      const height = Number(st.height) || 1080;
+      const codec = String(st.codec_name || "h264").toLowerCase().trim();
+      const pixFmt = String(st.pix_fmt || "yuv420p").toLowerCase().trim();
+
+      let fps = "24000/1001";
+      for (const cand of [st.r_frame_rate, st.avg_frame_rate]) {
+        if (!cand || typeof cand !== "string") continue;
+        if (cand.includes("/")) {
+          const [nStr, dStr] = cand.split("/", 2);
+          const nVal = Number(nStr || 0);
+          const dVal = Number(dStr || 0);
+          if (dVal > 0 && nVal / dVal >= 1 && nVal / dVal <= 120) {
+            const val = nVal / dVal;
+            if (Math.abs(val - 24000 / 1001) < 0.05 || Math.abs(val - 23.976) < 0.05) fps = "24000/1001";
+            else if (Math.abs(val - 24) < 0.01) fps = "24";
+            else if (Math.abs(val - 30000 / 1001) < 0.05 || Math.abs(val - 29.97) < 0.05) fps = "30000/1001";
+            else if (Math.abs(val - 30) < 0.01) fps = "30";
+            else if (Math.abs(val - 60000 / 1001) < 0.05 || Math.abs(val - 59.94) < 0.05) fps = "60000/1001";
+            else if (Math.abs(val - 60) < 0.01) fps = "60";
+            else fps = `${Math.round(nVal)}/${Math.round(dVal)}`;
+            break;
+          }
+        } else {
+          const val = Number(cand);
+          if (Number.isFinite(val) && val >= 1 && val <= 120) {
+            fps = Math.abs(val - 24000 / 1001) < 0.05 ? "24000/1001" : String(Number(val.toFixed(3)));
+            break;
+          }
+        }
+      }
+      return { width, height, fps, codec, pixFmt };
+    } catch {
+      return { width: 1920, height: 1080, fps: "24000/1001", codec: "hevc", pixFmt: "yuv420p" };
+    }
+  }
+
+  /**
+   * Safe, throttled On-VM CPU fallback transcoder (libx264) activated ONLY when ALL Kaggle accounts are degraded.
+   * - Encodes strictly 1 quality at a time sequentially (1080p -> 720p -> 480p, or requested backfill qualities)
+   *   so peak RAM and CPU stay bounded on the shared VM.
+   * - Respects `vmProfile.threadsPerEncode` (<=50% of host cores), `vmProfile.x264Preset`, `nice -n 19`, and `ionice -c 3`.
+   * - Persists verified SHA-256 per-quality checkpoints in `vm_cpu_fallback_<jobId>_<hash>` so restarts resume cleanly.
+   * - Uploads outputs via verified Hugging Face bucket upload (`uploadFilesToHfBucket`).
+   */
+  public async transcodeAndUploadJobOnVm(params: {
+    jobId: number;
+    animeId: number;
+    episodeNumber: number;
+    inputPath: string;
+    tracks: [string, number][];
+    hf: HuggingFaceAccount;
+    workBaseDir: string;
+    outputQualities?: VideoResolutionQuality[];
+    vmProfile: VmCpuFallbackProfile;
+    onProgress?: () => Promise<void>;
+  }): Promise<KiraBatchHfRecord[]> {
+    const {
+      jobId,
+      animeId,
+      episodeNumber,
+      inputPath,
+      tracks,
+      hf,
+      workBaseDir,
+      outputQualities,
+      vmProfile,
+      onProgress,
+    } = params;
+
+    if (!inputPath || !fs.existsSync(inputPath)) {
+      throw new Error(`Job #${jobId} staged input file missing for VM CPU fallback: ${inputPath}`);
+    }
+
+    const normalizedTracks = tracks.filter(([type]) => type === "sub" || type === "dub");
+    if (!normalizedTracks.length) {
+      throw new Error(`Job #${jobId} has no valid audio tracks for VM CPU fallback`);
+    }
+
+    const qualities: VideoResolutionQuality[] =
+      outputQualities && outputQualities.length > 0
+        ? outputQualities
+        : ["1080p", "720p", "480p"];
+
+    const stat = fs.statSync(inputPath);
+    const identity = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          input: path.resolve(inputPath),
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          tracks: normalizedTracks,
+          qualities,
+          animeId,
+          episodeNumber,
+          bucket: `${hf.owner}/${hf.bucket}`,
+          mode: "vm_cpu_fallback_v1",
+        }),
+      )
+      .digest("hex")
+      .slice(0, 20);
+
+    const workDir = path.join(workBaseDir, `vm_cpu_fallback_${jobId}_${identity}`);
+    await fs.promises.mkdir(workDir, { recursive: true });
+
+    const checkpointPath = path.join(workDir, "checkpoint.json");
+    let cachedRecords: KiraBatchHfRecord[] = [];
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(checkpointPath, "utf8"));
+      if (Array.isArray(parsed)) cachedRecords = parsed;
+    } catch {}
+
+    const records: KiraBatchHfRecord[] = [];
+    const addItems: [string, string][] = [];
+    const startTime = Date.now();
+
+    const saveCheckpoint = async () => {
+      await fs.promises.writeFile(checkpointPath + ".tmp", JSON.stringify(records));
+      await fs.promises.rename(checkpointPath + ".tmp", checkpointPath);
+    };
+
+    const trackRemoteFolders = new Map<string, { f1: string; f2: string }>();
+    for (const [tName] of normalizedTracks) {
+      trackRemoteFolders.set(tName, {
+        f1: crypto.createHash("sha256").update(`vmcpu:${identity}:${tName}`).digest("hex").slice(0, 32),
+        f2: crypto.createHash("sha256").update(`vmcpu:${jobId}:${identity}:${tName}`).digest("hex").slice(0, 32),
+      });
+    }
+
+    try {
+      const caps = await VideoEncodingManager.detectVmFfmpegCapabilities();
+      const videoInfo = await this.probeInputVideoForVmEncode(inputPath);
+      const encThreads = Math.max(1, vmProfile.threadsPerEncode);
+      const audioThreads = Math.min(2, encThreads);
+      const selectedPreset = vmProfile.x264Preset;
+
+      log.info(
+        "VM:CpuFallback",
+        `Job #${jobId} (Ep ${episodeNumber}): Starting throttled VM CPU libx264 encode [${qualities.join("/")}] ` +
+          `(preset=${selectedPreset}, threads=${encThreads}/${vmProfile.cpuCores} cores, codec=${videoInfo.codec}, fps=${videoInfo.fps}, nice=19${caps.hasIonice ? "+ionice" : ""})`,
+      );
+
+      // Verify audio stream indices against the actual input file
+      const probe = await inspectMkvStreamsSync(inputPath);
+      const resolvedTracks: [string, number][] = [];
+      for (const [tName, fallbackIdx] of normalizedTracks) {
+        const determined = this.determineTracksToEncode(probe, tName)[0]?.[1];
+        const idx = determined !== undefined ? determined : fallbackIdx;
+        if (idx === undefined || idx < 0 || (probe.audio.length > 0 && idx >= probe.audio.length)) {
+          throw new Error(`Missing verified ${tName} audio stream for Job #${jobId} on VM CPU fallback`);
+        }
+        resolvedTracks.push([tName, idx]);
+      }
+
+      const [primaryTrackName] = resolvedTracks[0];
+      const aacCodecArgs = caps.hasFdkAac
+        ? ["-c:a", "libfdk_aac", "-b:a", "256k", "-cutoff", "20000", "-ar", "48000", "-ac", "2"]
+        : ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"];
+      const audioSyncFilter = "aresample=async=1000:min_hard_comp=0.100000:first_pts=0,asetpts=PTS-STARTPTS";
+
+      // Check which qualities still need encoding
+      const audioPaths = new Map<string, string>();
+      const ensureAudioExtracted = async (trackName: string, audioIdx: number): Promise<string> => {
+        const existing = audioPaths.get(trackName);
+        if (existing && fs.existsSync(existing) && fs.statSync(existing).size > 1024) {
+          return existing;
+        }
+        const outAudio = path.join(workDir, `${trackName}_audio.m4a`);
+        if (!fs.existsSync(outAudio) || fs.statSync(outAudio).size <= 1024) {
+          await this.runLowPriorityFfmpeg(
+            [
+              "-hide_banner", "-y", "-v", "warning",
+              "-analyzeduration", "100M", "-probesize", "50M",
+              "-fflags", "+genpts+igndts+discardcorrupt",
+              "-vn", "-threads", String(audioThreads), "-i", inputPath,
+              "-map", `0:a:${audioIdx}`,
+              "-af", audioSyncFilter,
+              ...aacCodecArgs,
+              "-avoid_negative_ts", "make_zero",
+              "-max_muxing_queue_size", "4096",
+              "-movflags", "+faststart",
+              outAudio,
+            ],
+            { timeoutMs: 900_000, hasIonice: caps.hasIonice },
+          );
+        }
+        audioPaths.set(trackName, outAudio);
+        return outAudio;
+      };
+
+      const fpsSyncFlags = caps.hasFpsMode ? ["-fps_mode", "cfr"] : ["-vsync", "cfr"];
+      const swDecArgs = [
+        "-analyzeduration", "100M", "-probesize", "50M",
+        "-fflags", "+genpts+igndts+discardcorrupt",
+        ...(videoInfo.codec === "av1" && caps.hasLibdav1d ? ["-c:v", "libdav1d"] : []),
+        "-threads", String(encThreads),
+        "-err_detect", "ignore_err",
+      ];
+
+      const animeX264Base =
+        "subme=6:aq-mode=3:aq-strength=0.85:deblock=1,1:psy-rd=0.6,0.0:" +
+        "bframes=4:b-pyramid=normal:b-adapt=1:rc-lookahead=30:" +
+        "keyint=240:min-keyint=24:scenecut=40:open-gop=0";
+
+      const qualityProfiles: Record<
+        VideoResolutionQuality,
+        { crf: string; maxrate: string; bufsize: string; level: string; ref: number; height: number; wmSize: number; wmX: number; wmY: number }
+      > = {
+        "1080p": { crf: "20", maxrate: "6500k", bufsize: "13000k", level: "4.1", ref: 2, height: 1080, wmSize: 20, wmX: 20, wmY: 18 },
+        "720p": { crf: "21", maxrate: "3500k", bufsize: "7000k", level: "4.1", ref: 3, height: 720, wmSize: 14, wmX: 14, wmY: 12 },
+        "480p": { crf: "22", maxrate: "1600k", bufsize: "3200k", level: "3.1", ref: 3, height: 480, wmSize: 10, wmX: 10, wmY: 8 },
+      };
+
+      const canDrawWatermark = Boolean(caps.hasDrawtext && caps.systemFontPath);
+      const escapedFontPath = caps.systemFontPath
+        ? caps.systemFontPath.replace(/\\/g, "/").replace(/:/g, "\\:")
+        : "";
+
+      for (let qIdx = 0; qIdx < qualities.length; qIdx++) {
+        const qName = qualities[qIdx];
+        const prof = qualityProfiles[qName];
+
+        // Check if all tracks for this quality are already verified in checkpoint
+        const allTracksCachedForQuality: KiraBatchHfRecord[] = [];
+        const allTracksAddItemsForQuality: [string, string][] = [];
+        let qualityFullyCached = true;
+
+        for (const [tName] of resolvedTracks) {
+          const outMp4Path = path.join(workDir, `${tName}_${qName}.mp4`);
+          const cached = cachedRecords.find((r) => r.type === tName && r.quality === qName);
+          if (
+            cached &&
+            fs.existsSync(outMp4Path) &&
+            fs.statSync(outMp4Path).size === cached.metadata?.size &&
+            (await this.computeFileSha256(outMp4Path)) === cached.sha256
+          ) {
+            allTracksCachedForQuality.push(cached);
+            allTracksAddItemsForQuality.push([outMp4Path, cached.huggingface.path]);
+          } else {
+            qualityFullyCached = false;
+            break;
+          }
+        }
+
+        if (qualityFullyCached) {
+          records.push(...allTracksCachedForQuality);
+          addItems.push(...allTracksAddItemsForQuality);
+          continue;
+        }
+
+        const primaryAudioPath = await ensureAudioExtracted(primaryTrackName, resolvedTracks[0][1]);
+        const primaryOutPath = path.join(workDir, `${primaryTrackName}_${qName}.mp4`);
+
+        const scaleFilter =
+          qName === "1080p" && videoInfo.height === 1080
+            ? "format=yuv420p"
+            : `scale=-2:${prof.height}:flags=bicubic+accurate_rnd,format=yuv420p`;
+
+        const buildVideoFilter = (withWatermark: boolean): string => {
+          const base = `setpts=PTS-STARTPTS,${scaleFilter}`;
+          if (!withWatermark || !canDrawWatermark) return base;
+          return (
+            `${base},drawtext=fontfile='${escapedFontPath}':text='AniLight':` +
+            `fontsize=${prof.wmSize}:fontcolor=white@0.49:borderw=1:bordercolor=black@0.35:` +
+            `x=${prof.wmX}:y=${prof.wmY}:enable='between(t,0,30)',format=yuv420p`
+          );
+        };
+
+        const buildEncodeArgs = (baselineSafe: boolean, withWatermark: boolean): string[] => {
+          const x264Args = baselineSafe
+            ? [
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", prof.crf,
+                "-maxrate", prof.maxrate, "-bufsize", prof.bufsize,
+                "-profile:v", "high", "-level:v", prof.level,
+                "-g", "240", "-threads", String(encThreads),
+              ]
+            : [
+                "-c:v", "libx264", "-preset", selectedPreset, "-crf", prof.crf,
+                "-maxrate", prof.maxrate, "-bufsize", prof.bufsize,
+                "-profile:v", "high", "-level:v", prof.level,
+                "-x264-params", `${animeX264Base}:ref=${prof.ref}:threads=${encThreads}:lookahead-threads=1`,
+              ];
+
+          return [
+            "-hide_banner", "-y", "-v", "warning",
+            ...swDecArgs,
+            "-i", inputPath,
+            "-i", primaryAudioPath,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-sn", "-dn", "-map_chapters", "-1",
+            "-vf", buildVideoFilter(withWatermark),
+            ...x264Args,
+            "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "copy",
+            "-metadata", "title=AniLight",
+            "-metadata", "comment=AniLight",
+            ...fpsSyncFlags,
+            "-r", videoInfo.fps,
+            "-avoid_negative_ts", "make_zero",
+            "-max_muxing_queue_size", "4096",
+            "-movflags", "+faststart",
+            primaryOutPath,
+          ];
+        };
+
+        let usedWatermark = canDrawWatermark;
+        const qStart = Date.now();
+        try {
+          await this.runLowPriorityFfmpeg(buildEncodeArgs(false, canDrawWatermark), {
+            hasIonice: caps.hasIonice,
+          });
+        } catch (tier1Err: any) {
+          log.warn(
+            "VM:CpuFallback",
+            `Job #${jobId} (${qName}): Anime-tuned encode failed (${tier1Err?.message || tier1Err}); retrying safe baseline veryfast...`,
+          );
+          await fs.promises.unlink(primaryOutPath).catch(() => {});
+          usedWatermark = false;
+          await this.runLowPriorityFfmpeg(buildEncodeArgs(true, false), {
+            hasIonice: caps.hasIonice,
+          });
+        }
+
+        if (!fs.existsSync(primaryOutPath) || fs.statSync(primaryOutPath).size < 10_240) {
+          throw new Error(`VM CPU fallback produced empty MP4 for Job #${jobId} (${primaryTrackName} ${qName})`);
+        }
+
+        // Remux secondary audio tracks (e.g. dual-audio dub) with zero video re-encoding
+        for (let tIdx = 1; tIdx < resolvedTracks.length; tIdx++) {
+          const [extraName, extraAudioIdx] = resolvedTracks[tIdx];
+          const extraAudioPath = await ensureAudioExtracted(extraName, extraAudioIdx);
+          const extraOutPath = path.join(workDir, `${extraName}_${qName}.mp4`);
+          await this.runLowPriorityFfmpeg(
+            [
+              "-hide_banner", "-y", "-v", "warning",
+              "-i", primaryOutPath,
+              "-i", extraAudioPath,
+              "-map", "0:v:0",
+              "-map", "1:a:0",
+              "-c:v", "copy",
+              "-c:a", "copy",
+              "-metadata", "title=AniLight",
+              "-metadata", "comment=AniLight",
+              "-avoid_negative_ts", "make_zero",
+              "-movflags", "+faststart",
+              extraOutPath,
+            ],
+            { timeoutMs: 600_000, hasIonice: caps.hasIonice },
+          );
+          if (!fs.existsSync(extraOutPath) || fs.statSync(extraOutPath).size < 10_240) {
+            throw new Error(`VM CPU fallback produced empty dual-audio MP4 for Job #${jobId} (${extraName} ${qName})`);
+          }
+        }
+
+        for (const [tName] of resolvedTracks) {
+          const outMp4Path = path.join(workDir, `${tName}_${qName}.mp4`);
+          const sha256 = await this.computeFileSha256(outMp4Path);
+          const outSize = fs.statSync(outMp4Path).size;
+          const folders = trackRemoteFolders.get(tName)!;
+          const remotePath = `${folders.f1}/${folders.f2}/${qName}.mp4`;
+          const downloadUrl = `https://huggingface.co/buckets/${hf.owner}/${hf.bucket}/resolve/${remotePath}`;
+
+          records.push({
+            job_id: jobId,
+            anime_id: animeId,
+            episode_number: episodeNumber,
+            type: tName,
+            quality: qName,
+            sha256,
+            metadata: {
+              container: "mp4",
+              size: outSize,
+              watermarked: usedWatermark,
+              encoder: "libx264_vm_cpu_fallback",
+              preset: selectedPreset,
+              vmThreads: encThreads,
+            },
+            huggingface: {
+              owner: hf.owner,
+              repo: hf.bucket,
+              path: remotePath,
+              downloadUrl,
+            },
+          });
+          addItems.push([outMp4Path, remotePath]);
+        }
+
+        await saveCheckpoint();
+        log.info(
+          "VM:CpuFallback",
+          `Job #${jobId}: Encoded ${qName} (${resolvedTracks.length} track(s)) in ${((Date.now() - qStart) / 1000).toFixed(1)}s`,
+        );
+
+        if (onProgress) {
+          await onProgress().catch(() => {});
+        }
+
+        // Brief breathing pause between qualities so VM CPU/IO queues stay smooth
+        if (qIdx < qualities.length - 1 && vmProfile.interQualityPauseMs > 0) {
+          await new Promise((r) => setTimeout(r, vmProfile.interQualityPauseMs));
+        }
+      }
+
+      log.info(
+        "VM:CpuFallback",
+        `Job #${jobId}: Finished VM CPU fallback encode (${addItems.length} MP4 file(s)) in ${((Date.now() - startTime) / 1000).toFixed(1)}s. Uploading to HF ${hf.owner}/${hf.bucket}...`,
+      );
+
+      await this.uploadFilesToHfBucket(hf, addItems);
+
+      log.success(
+        "VM:CpuFallback",
+        `Job #${jobId}: Uploaded ${addItems.length} VM CPU fallback MP4 stream(s) to Hugging Face!`,
+      );
+
+      return records;
+    } catch (err) {
+      log.warn("VM:CpuFallback", `Job #${jobId}: retaining checkpoint for retry in ${workDir}`);
       throw err;
     }
   }

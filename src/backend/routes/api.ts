@@ -984,7 +984,7 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     // 2. Drain Pipeline 1 (2-slot VM Remux queue)
     const startedVmJobIds = await PipelineEngineService.drainVmRemuxQueue();
 
-    // 3. Seal & dispatch Pipeline 2 (Kaggle GPU) batches
+    // 3. Seal & dispatch Pipeline 2 (Kaggle) batches, or trigger On-VM CPU fallback if all Kaggle accounts are degraded
     const pendingBatches = await db
       .select({ id: schema.pipelineBatch.id })
       .from(schema.pipelineBatch)
@@ -1011,11 +1011,15 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       })
       .catch(() => {});
 
+    const fallbackActive = PipelineEngineService.isVmCpuFallbackActive();
+    const vmCpuActive = PipelineEngineService.getActiveVmCpuFallbackCount();
+
     return {
       ok: true,
-      message: `Force flush & sync complete: ${startedVmJobIds.length} VM slot(s) started, ${allDispatchIds.length} GPU batch(es) dispatched${syncRes.failedBatches > 0 || syncRes.reconciledJobs > 0 ? `, reconciled ${syncRes.failedBatches} errored batch(es) & ${syncRes.reconciledJobs} stuck job(s)` : ""}.`,
+      message: `Force flush & sync complete: ${startedVmJobIds.length} VM remux slot(s) started, ${allDispatchIds.length} Kaggle batch(es) dispatched${fallbackActive ? ` (All Kaggle accounts degraded — On-VM CPU fallback active: ${vmCpuActive} running)` : ""}${syncRes.failedBatches > 0 || syncRes.reconciledJobs > 0 ? `, reconciled ${syncRes.failedBatches} errored batch(es) & ${syncRes.reconciledJobs} stuck job(s)` : ""}.`,
       startedVmJobIds,
       dispatchedBatchIds: allDispatchIds,
+      vmCpuFallbackActive: fallbackActive,
       reconciled: syncRes,
     };
   });
@@ -1103,8 +1107,52 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return { ok: true, message: `Dispatched execution for Batch #${batchId}`, batch };
   });
 
+  app.post("/system/check-kaggle-health", async () => {
+    log.info("API", "Manual Kaggle account health check triggered");
+    const accounts = await PipelineEngineService.checkAllKaggleAccountsHealth({ reason: "manual_api" });
+    const healthyCount = accounts.filter((a) => a.healthy).length;
+    const degradedCount = accounts.length - healthyCount;
+    const allDegraded = accounts.length === 0 || degradedCount === accounts.length;
+
+    let startedFallbackJobIds: number[] = [];
+    let sealedBatchIds: number[] = [];
+
+    if (allDegraded) {
+      startedFallbackJobIds = await PipelineEngineService.drainVmCpuFallbackQueue();
+    } else {
+      sealedBatchIds = await PipelineEngineService.sealAvailableBatches({
+        forceFlush: false,
+        triggerReason: "kaggle_health_recovered",
+      });
+      for (const bId of sealedBatchIds) {
+        await dispatchBatchExecution(bId);
+      }
+    }
+
+    const message =
+      accounts.length === 0
+        ? "No Kaggle accounts configured; On-VM CPU fallback handles Pipeline 2 jobs."
+        : allDegraded
+          ? `0/${accounts.length} Kaggle accounts healthy (all degraded). On-VM CPU fallback engaged${startedFallbackJobIds.length > 0 ? ` (${startedFallbackJobIds.length} job started)` : ""}.`
+          : degradedCount > 0
+            ? `${healthyCount}/${accounts.length} Kaggle account(s) healthy; ${degradedCount} degraded (excluded from round-robin).`
+            : `All ${healthyCount}/${accounts.length} Kaggle account(s) healthy and active in round-robin.`;
+
+    return {
+      ok: true,
+      accounts,
+      healthyCount,
+      degradedCount,
+      allDegraded,
+      startedFallbackJobIds,
+      sealedBatchIds,
+      message,
+    };
+  });
+
   app.post("/system/sync-encoding", async () => {
     log.info("API", "Live encoding & Kaggle status reconciliation triggered manually");
+    await PipelineEngineService.checkAllKaggleAccountsHealth({ reason: "sync_encoding" }).catch(() => {});
     const syncRes = await PipelineEngineService.reconcileStuckEncodingStates({
       liveKaggleCheck: true,
     });
@@ -1125,7 +1173,7 @@ export const apiRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       message:
         syncRes.failedBatches > 0 || syncRes.completedBatches > 0 || syncRes.reconciledJobs > 0
           ? `Live Sync resolved ${syncRes.failedBatches} errored batch(es), ${syncRes.completedBatches} completed batch(es), and ${syncRes.reconciledJobs} stuck encoding job(s).`
-          : `Verified all active VM Remux & Kaggle ${KAGGLE_COMPUTE_MODE === "cpu" ? "CPU" : "GPU"} encoding tasks (${startedVmJobIds.length} VM slot(s) started, ${sealedBatchIds.length} batch(es) sealed).`,
+          : `Verified Kaggle account health & encoding tasks (${startedVmJobIds.length} VM remux slot(s) started, ${sealedBatchIds.length} Kaggle batch(es) sealed${PipelineEngineService.isVmCpuFallbackActive() ? ", VM CPU fallback active" : ""}).`,
     };
   });
 

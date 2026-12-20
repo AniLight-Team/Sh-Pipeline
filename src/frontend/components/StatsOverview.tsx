@@ -156,33 +156,45 @@ export function StatsOverview({ stats }: StatsOverviewProps) {
             <div className="space-y-1.5 mt-2">
               {accounts.kaggle.map((acc) => {
                 const slotCount = Math.max(1, acc.maxTasks || maxPerAccount);
+                const isDegraded = acc.health === "degraded" || acc.healthy === false;
                 return (
                   <div
                     key={acc.username}
-                    className="flex items-center justify-between text-xs p-1.5 rounded-xl bg-white/[0.02] border border-white/[0.05]"
+                    className={`flex items-center justify-between text-xs p-1.5 rounded-xl border ${
+                      isDegraded
+                        ? "bg-rose-500/10 border-rose-500/30"
+                        : "bg-white/[0.02] border-white/[0.05]"
+                    }`}
+                    title={isDegraded ? acc.degradedReason || "Degraded" : acc.username}
                   >
-                    <span className="font-mono text-zinc-300 truncate max-w-[110px]" title={acc.username}>
+                    <span className={`font-mono truncate max-w-[110px] ${isDegraded ? "text-rose-300" : "text-zinc-300"}`}>
                       {acc.username}
                     </span>
 
                     {/* Dynamic Slot Indicators */}
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] text-zinc-500 font-mono">
-                        {acc.activeTasks ?? 0}/{slotCount}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {Array.from({ length: slotCount }, (_, slotIdx) => (
-                          <span
-                            key={slotIdx}
-                            className={`w-2 h-2 rounded-full ${
-                              acc.slots?.[slotIdx] || (acc.activeTasks ?? 0) >= slotIdx + 1
-                                ? "bg-indigo-400 animate-pulse"
-                                : "bg-zinc-700"
-                            }`}
-                            title={`Slot ${slotIdx + 1}`}
-                          />
-                        ))}
-                      </div>
+                      {isDegraded ? (
+                        <span className="text-[10px] text-rose-300 font-mono uppercase">degraded</span>
+                      ) : (
+                        <>
+                          <span className="text-[10px] text-zinc-500 font-mono">
+                            {acc.activeTasks ?? 0}/{slotCount}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {Array.from({ length: slotCount }, (_, slotIdx) => (
+                              <span
+                                key={slotIdx}
+                                className={`w-2 h-2 rounded-full ${
+                                  acc.slots?.[slotIdx] || (acc.activeTasks ?? 0) >= slotIdx + 1
+                                    ? "bg-indigo-400 animate-pulse"
+                                    : "bg-zinc-700"
+                                }`}
+                                title={`Slot ${slotIdx + 1}`}
+                              />
+                            ))}
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
                 );

@@ -117,7 +117,9 @@ export const batchExecuteFn = inngest.createFunction(
 
         if (progress.state === "failed") {
           const errMsg = progress.errorDetail || `Kaggle ${computeLabel} kernel failed with status: ${progress.rawStatus}`;
-          const preserveAttempts = progress.rawStatus === "account_rotated";
+          const preserveAttempts =
+            progress.rawStatus === "account_rotated" ||
+            progress.rawStatus === "auth_or_permission_error";
           await step.run(`cleanup-failed-batch-${pollIdx}`, async () => {
             await PipelineEngineService.handleBatchFailure(batchId, errMsg, {
               preserveJobAttempts: preserveAttempts,
@@ -179,6 +181,7 @@ export const batchExecuteFn = inngest.createFunction(
     // Phase 6: Check if next available batch(es) can be sealed and dispatched, drain VM remux slots, AND wake up any queued downloads waiting on the 56 GB limit
     const drainResult = await step.run("phase-6-drain-next-batch-slots", async () => {
       await PipelineEngineService.drainVmRemuxQueue();
+      await PipelineEngineService.drainVmCpuFallbackQueue();
 
       const existingCreated = await db
         .select({ id: schema.pipelineBatch.id })

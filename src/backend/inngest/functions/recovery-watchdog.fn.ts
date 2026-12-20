@@ -36,10 +36,12 @@ export const recoveryWatchdogFn = inngest.createFunction(
       const maxRuntimeHours = KAGGLE_COMPUTE_MODE === "cpu" ? 11.5 : 6;
       const maxRuntimeMs = maxRuntimeHours * 3600 * 1000;
 
-      // 0. Reconcile any stuck 'encoding' jobs/batches (including live Kaggle status check for stale batches)
-      // and drain Pipeline 1 (2-at-a-time VM Direct-Remux queue — no batching)
+      // 0. Poll Kaggle account health if due, reconcile any stuck 'encoding' jobs/batches,
+      //    drain Pipeline 1 (2-at-a-time VM Direct-Remux queue), and drain On-VM CPU fallback if all Kaggle accounts are degraded
+      await PipelineEngineService.checkAllKaggleAccountsHealthIfDue({ reason: "watchdog" }).catch(() => {});
       await PipelineEngineService.reconcileStuckEncodingStates({ liveKaggleCheck: false });
       await PipelineEngineService.drainVmRemuxQueue();
+      await PipelineEngineService.drainVmCpuFallbackQueue();
 
       // 1. Recover orphaned "queued" jobs that haven't transitioned to downloading after >2m
       const orphanedQueuedJobs = await db

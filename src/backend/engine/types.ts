@@ -267,12 +267,43 @@ export interface ActiveBatchSummary {
   lastError?: string | null;
 }
 
+export type KaggleAccountHealthState = "healthy" | "degraded" | "unknown";
+
 export interface KaggleAccountStatus {
   username: string;
   activeTasks: number;
   maxTasks: number;
   isBusy: boolean;
   slots: boolean[];
+  health: KaggleAccountHealthState;
+  healthy: boolean;
+  degradedReason?: string | null;
+  lastCheckedAt?: string | null;
+  lastHealthyAt?: string | null;
+  degradedSince?: string | null;
+  consecutiveFailures?: number;
+  inQueuedStallCooldown?: boolean;
+  cooldownUntil?: string | null;
+}
+
+export interface VmCpuFallbackTelemetry {
+  enabled: boolean;
+  active: boolean; // True when all Kaggle accounts are degraded/unavailable and fallback is engaged
+  activeJobs: number;
+  maxConcurrentJobs: number;
+  cpuCores: number;
+  cpuModel: string;
+  totalMemBytes: number;
+  availableMemBytes: number;
+  loadAvg1m: number;
+  loadRatio: number;
+  maxLoadRatio: number;
+  threadsPerEncode: number;
+  x264Preset: string;
+  cooldownSeconds: number;
+  nextAllowedAt: string | null;
+  canStartNow: boolean;
+  throttleReason: string | null;
 }
 
 export interface StagedFileDiskEntry {
@@ -309,14 +340,28 @@ export interface PipelineStats {
   activeBatches: ActiveBatchSummary[];
   concurrency: {
     active: number;
-    max: number; // total kaggle accounts * maxPerAccount
+    max: number; // total healthy kaggle accounts * maxPerAccount
     accountsCount: number;
+    healthyAccountsCount?: number;
+    degradedAccountsCount?: number;
+    allKaggleDegraded?: boolean;
     maxPerAccount: number;
     computeMode?: "cpu" | "gpu";
     x264Preset?: string;
     vmActive?: number;
     vmMax?: number;
+    vmCpuFallbackActive?: number;
+    vmCpuFallbackMax?: number;
     discoveryConcurrency?: number;
+  };
+  vmCpuFallback?: VmCpuFallbackTelemetry;
+  kaggleHealth?: {
+    healthyCount: number;
+    degradedCount: number;
+    totalCount: number;
+    allDegraded: boolean;
+    lastPollAt: string | null;
+    pollIntervalSeconds: number;
   };
   queue: {
     queued: number;
