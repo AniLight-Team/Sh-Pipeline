@@ -388,3 +388,49 @@ test("TsukihimeClient.fetchTorrentById resolves direct manual torrent payloads a
   assert.equal(await TsukihimeClient.fetchTorrentById(1234567), null);
   await assert.rejects(() => TsukihimeClient.fetchTorrentById(99999), /adult/i);
 });
+
+test("Tsukihime discovers movie entries with episode_no=null and preserves movie title variants while rejecting wrong movies", async t => {
+  const anime = {
+    id: 9485,
+    anilist: 182206,
+    mal: 59971,
+    anidb: 18885,
+    is_movie: 1,
+    total_episodes: 1,
+    title: "Tensei Shitara Slime Datta Ken: Soukai no Namida-hen",
+    english_title: "That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea",
+  };
+  const erai1080 = makeEntry(16232, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [1080p CR WEB-DL AVC AAC][MultiSub][8A12EE4B]", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"], group: { id: 3, name: "Erai-raws" },
+  });
+  const erai720 = makeEntry(16233, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [720p CR WEB-DL AVC AAC][MultiSub][EE4A2D09]", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"], group: { id: 3, name: "Erai-raws" },
+  });
+  const erai480 = makeEntry(16234, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [480p CR WEB-DL AVC AAC][MultiSub][BD471577]", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"], group: { id: 3, name: "Erai-raws" },
+  });
+  const subsPlease = makeEntry(16376, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 2 - Soukai no Namida-hen (1080p) [F0730223].mkv", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"], group: { id: 4, name: "SubsPlease" },
+  });
+  const beatrice = makeEntry(35593, "[Beatrice-Raws] Tensei Shitara Slime Datta Ken - Soukai no Namida Hen [BDRip 1920x1080 HEVC TrueHD FLAC] | That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"], group: { id: 626, name: "Beatrice-Raws" },
+  });
+  const wrongMovie = makeEntry(99901, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 1 - Guren no Kizuna-hen (1080p)", {
+    anime, episode_no: null, audiolangs: ["ja"], sublangs: ["en"],
+  });
+
+  t.mock.method(client, "requestJson", async (path: string) => {
+    const { pathname } = new URL(path, "https://test.invalid");
+    if (pathname === "/animes/anilist/182206") return anime;
+    if (pathname === "/animes/9485/episodes/1") return { anime, results: [] };
+    if (pathname === "/torrents") return { anime, results: [erai1080, erai720, erai480, subsPlease, beatrice, wrongMovie] };
+    return { anime, results: [] };
+  });
+
+  const res = await TsukihimeClient.fetchTorrents({ anilistId: 182206 }, {
+    targetEp: 1,
+    langType: "sub",
+    knownTitles: [anime.title, anime.english_title],
+  });
+  assert.deepEqual(res.torrents.map(item => item.tsukihime_id).sort((a, b) => (a ?? 0) - (b ?? 0)), [16232, 16233, 16234, 16376, 35593]);
+});

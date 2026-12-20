@@ -960,6 +960,35 @@ export async function buildAniListPrequelOffsetContext(
   const root = await fetchMedia(anilistId);
   if (!root) return emptyContext("none");
 
+  const localEpisodeCount = positiveInt(root.episodes) ?? (root.format === "MOVIE" ? 1 : null);
+  const byEp = new Map<number, LocalEpisodeScheduleInfo>();
+  for (const slot of root.airingSchedule ?? []) {
+    const ep = positiveInt(slot?.episode);
+    const at = positiveInt(slot?.airingAt);
+    if (ep === null || at === null || at <= 946_684_800) continue;
+    byEp.set(ep, { episodeNumber: ep, airedAtSec: at, title: null });
+  }
+  const maxEpisode = localEpisodeCount ?? Math.max(0, ...byEp.keys());
+  for (const [ep, title] of streamingEpisodeTitles(root, maxEpisode)) {
+    const existing = byEp.get(ep);
+    if (existing) existing.title = title;
+    else byEp.set(ep, { episodeNumber: ep, airedAtSec: null, title });
+  }
+  const localEpisodes = [...byEp.values()].sort((a, b) => a.episodeNumber - b.episodeNumber);
+
+  // Movies never inherit cumulative TV season episode offsets from their franchise prequels.
+  if (root.format === "MOVIE") {
+    return {
+      candidateOffsets: [],
+      prequelStartDates: [],
+      localEpisodes,
+      prequelChain: [],
+      localEpisodeCount,
+      mergedPrequelOffset: null,
+      source: "anilist",
+    };
+  }
+
   const rootMal = positiveInt(root.idMal);
   let mergedRun = rootMal !== null;
   let mergedPrequelOffset = 0;
@@ -996,25 +1025,10 @@ export async function buildAniListPrequelOffsetContext(
     current = prequel;
   }
 
-  const localEpisodeCount = positiveInt(root.episodes);
-  const byEp = new Map<number, LocalEpisodeScheduleInfo>();
-  for (const slot of root.airingSchedule ?? []) {
-    const ep = positiveInt(slot?.episode);
-    const at = positiveInt(slot?.airingAt);
-    if (ep === null || at === null || at <= 946_684_800) continue;
-    byEp.set(ep, { episodeNumber: ep, airedAtSec: at, title: null });
-  }
-  const maxEpisode = localEpisodeCount ?? Math.max(0, ...byEp.keys());
-  for (const [ep, title] of streamingEpisodeTitles(root, maxEpisode)) {
-    const existing = byEp.get(ep);
-    if (existing) existing.title = title;
-    else byEp.set(ep, { episodeNumber: ep, airedAtSec: null, title });
-  }
-
   return {
     candidateOffsets,
     prequelStartDates,
-    localEpisodes: [...byEp.values()].sort((a, b) => a.episodeNumber - b.episodeNumber),
+    localEpisodes,
     prequelChain,
     localEpisodeCount,
     mergedPrequelOffset: mergedPrequelOffset || null,

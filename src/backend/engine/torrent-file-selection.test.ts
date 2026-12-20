@@ -72,6 +72,47 @@ test("verified standalone titles may omit the episode number from the only named
   assert.equal(ReleaseFilter.matchFilesToEpisodes(files(name), { ...options, totalExpectedEps: 2 }).size, 0);
   assert.equal(ReleaseFilter.matchFilesToEpisodes(files("video.mkv"), options).size, 0);
   assert.equal(ReleaseFilter.matchFilesToEpisodes(files(name, "video.mkv"), options).size, 0);
+
+  // Real movie naming variants: Erai-raws "- Movie" filename and SubsPlease "Movie 2 - <Subtitle>"
+  const slimeTitles = [
+    "Tensei Shitara Slime Datta Ken: Soukai no Namida-hen",
+    "That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea",
+  ];
+  const eraiMovieFile = "[Erai-raws] Tensei Shitara Slime Datta Ken - Soukai no Namida-hen - Movie [1080p CR WEB-DL AVC AAC][MultiSub][8A12EE4B].mkv";
+  assert.deepEqual(
+    ReleaseFilter.matchFilesToEpisodes(files(eraiMovieFile), {
+      knownTitles: slimeTitles,
+      targetEp: 1,
+      effectiveEp: 1,
+      torrentTitle: "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [1080p CR WEB-DL AVC AAC][MultiSub][8A12EE4B]",
+      totalExpectedEps: 1,
+      allowVerifiedSeason: true,
+    }).get(1),
+    [0, eraiMovieFile],
+  );
+  const subsPleaseMovieFile = "[SubsPlease] Tensei shitara Slime Datta Ken Movie 2 - Soukai no Namida-hen (1080p) [F0730223].mkv";
+  assert.deepEqual(
+    ReleaseFilter.matchFilesToEpisodes(files(subsPleaseMovieFile), {
+      knownTitles: slimeTitles,
+      targetEp: 1,
+      effectiveEp: 1,
+      torrentTitle: subsPleaseMovieFile,
+      totalExpectedEps: 1,
+      allowVerifiedSeason: true,
+    }).get(1),
+    [0, subsPleaseMovieFile],
+  );
+  // Multi-episode shows still reject "- Movie" files even with a matching franchise
+  assert.equal(
+    ReleaseFilter.matchFilesToEpisodes(files(eraiMovieFile), {
+      knownTitles: slimeTitles,
+      targetEp: 1,
+      effectiveEp: 1,
+      torrentTitle: eraiMovieFile,
+      totalExpectedEps: 12,
+    }).size,
+    0,
+  );
 });
 
 test("verified sequel and donghua filenames isolate cleanly without accepting wrong seasons", () => {

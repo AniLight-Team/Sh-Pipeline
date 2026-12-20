@@ -20,6 +20,7 @@ const requestQueue = new PQueue({
 interface AniListMedia {
   id: number;
   idMal?: number;
+  format?: string;
   title?: { romaji?: string; english?: string; native?: string };
   synonyms?: string[];
   countryOfOrigin?: string;
@@ -192,7 +193,7 @@ export class AnimeMetadataResolver {
               ? resolved.primaryTitle
               : tsukihimeAnime.english_title || tsukihimeAnime.title || resolved.primaryTitle,
           synonyms: Array.from(new Set([...(resolved.synonyms || []), ...tsukiSynonyms])),
-          totalEpisodes: resolved.totalEpisodes || tsukihimeAnime.total_episodes || undefined,
+          totalEpisodes: resolved.totalEpisodes || tsukihimeAnime.total_episodes || (tsukihimeAnime.is_movie === 1 ? 1 : undefined),
           coverImage: resolved.coverImage || tsukihimeAnime.thumbnail || undefined,
           source: resolved.source === "unresolved" ? "tsukihime" : `${resolved.source}+tsukihime`,
         };
@@ -443,6 +444,7 @@ export class AnimeMetadataResolver {
           Media(id: $id, type: ANIME) {
             id
             idMal
+            format
             title {
               romaji
               english
@@ -528,7 +530,7 @@ export class AnimeMetadataResolver {
         titleNative,
         primaryTitle,
         synonyms,
-        totalEpisodes: media.episodes || undefined,
+        totalEpisodes: media.episodes || (media.format === "MOVIE" ? 1 : undefined),
         coverImage: media.coverImage?.large || media.coverImage?.medium || undefined,
         status: media.status || undefined,
       };

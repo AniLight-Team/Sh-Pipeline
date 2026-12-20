@@ -184,6 +184,38 @@ test("AniList offset context for Steel Ball Run 2nd-3rd STAGE walks the PREQUEL 
   assert.equal(context.localEpisodes[10].airedAtSec, sec("2026-12-04T08:00:00Z"));
 });
 
+test("AniList offset context skips TV prequel walking for MOVIE entries and defaults episode count to 1", async () => {
+  let fetchCalls = 0;
+  const movieMedia: AniListOffsetMedia = {
+    id: 182206,
+    idMal: 59971,
+    type: "ANIME",
+    format: "MOVIE",
+    status: "FINISHED",
+    episodes: null,
+    startDate: { year: 2026, month: 2, day: 27 },
+    streamingEpisodes: [],
+    relations: {
+      edges: [
+        {
+          relationType: "PREQUEL",
+          node: { id: 156822, idMal: 53580, type: "ANIME", format: "TV", status: "FINISHED", episodes: 24, startDate: { year: 2024, month: 4, day: 5 } },
+        },
+      ],
+    },
+    airingSchedule: [],
+  };
+  const context = await buildAniListPrequelOffsetContext(182206, async (id) => {
+    fetchCalls++;
+    return id === 182206 ? movieMedia : null;
+  });
+  assert.equal(fetchCalls, 1, "should not query TV prequel entries for a MOVIE");
+  assert.deepEqual(context.candidateOffsets, []);
+  assert.deepEqual(context.prequelChain, []);
+  assert.equal(context.localEpisodeCount, 1);
+  assert.equal(context.source, "anilist");
+});
+
 test("loadPrequelOffsetContext uses AniList when the pipeline DB has no AniLight tables, caches it, and survives AniList outages", async () => {
   resetPrequelOffsetContextCache();
   const emptyDb = async () => ({ candidateOffsets: [], prequelStartDates: [], localEpisodes: [] });

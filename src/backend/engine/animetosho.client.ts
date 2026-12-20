@@ -129,7 +129,7 @@ export class AnimeToshoClient {
         );
 
         const hasTopQuality = matchingCandidates.some(([item, effectiveEp]) =>
-          ReleaseFilter.isHighQualityCandidate(item, effectiveEp, langType, knownTitles),
+          ReleaseFilter.isHighQualityCandidate(item, effectiveEp, langType, knownTitles, episodeCount),
         );
 
         const isDubSearch = String(langType).toLowerCase() === "dub";
@@ -206,6 +206,7 @@ export class AnimeToshoClient {
         return ReleaseFilter.matchesSeriesTitle(item.title, options.knownTitles, {
           allowUnmarkedSeason: reportedId === anidbId,
           allowVerifiedSeason: reportedId === anidbId,
+          allowMovieTitle: options.episodeCount === 1,
         });
       },
     );
@@ -237,6 +238,7 @@ export class AnimeToshoClient {
         if (reportedId !== expectedAnidbId) return false;
         return ReleaseFilter.matchesSeriesTitle(item.title, knownTitles, {
           allowVerifiedSeason: true,
+          allowMovieTitle: options.episodeCount === 1,
         });
       },
     );

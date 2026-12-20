@@ -93,7 +93,7 @@ export async function findBackfillTorrents(job: BackfillSearch): Promise<Release
   const original = ReleaseFilter.parseTitle(torrentTitle, knownTitles);
   const storedEpisode = Number(job.sourceEffectiveEp);
   const effectiveEp = original.singleEp ?? (Number.isInteger(storedEpisode) && storedEpisode > 0 ? storedEpisode : episodeNumber);
-  const expectedEpisodes = Number(job.metadata?.totalEpisodes) || null;
+  let expectedEpisodes = Number(job.metadata?.totalEpisodes) || null;
   const options: FetchTorrentsOptions = {
     targetEp: episodeNumber,
     langType: type,
@@ -165,6 +165,10 @@ export async function findBackfillTorrents(job: BackfillSearch): Promise<Release
 
   options.expectedAnidbId = tsukihime?.anime?.anidb || job.anidbId;
   if (tsukihime?.anime) {
+    if (!expectedEpisodes) {
+      expectedEpisodes = tsukihime.anime.total_episodes || (tsukihime.anime.is_movie === 1 ? 1 : null);
+      options.episodeCount = expectedEpisodes;
+    }
     if (!knownTitles.length) {
       knownTitles = canonicalDiscoveryTitles({
         titleRomaji: tsukihime.anime.title,

@@ -203,11 +203,11 @@ export class ReleaseFilter {
   public static matchesSeriesTitle(
     releaseTitle: string,
     knownTitles: (string | null | undefined)[],
-    { allowUnmarkedSeason = false, allowVerifiedSeason = false } = {},
+    { allowUnmarkedSeason = false, allowVerifiedSeason = false, allowMovieTitle = false } = {},
   ): boolean {
     if (typeof releaseTitle !== "string") return false;
     const releaseName = this.releaseName(releaseTitle);
-    return this.matchesLeadingSeriesTitle(releaseName, knownTitles, allowUnmarkedSeason, false, allowVerifiedSeason) ||
+    return this.matchesLeadingSeriesTitle(releaseName, knownTitles, allowUnmarkedSeason, false, allowVerifiedSeason, allowMovieTitle) ||
       this.findTrailingCourAlias(releaseName, knownTitles, allowUnmarkedSeason) !== undefined;
   }
 
@@ -250,6 +250,7 @@ export class ReleaseFilter {
     allowUnmarkedSeason: boolean,
     verifiedCourAlias = false,
     allowVerifiedSeason = false,
+    allowMovieTitle = false,
   ): boolean {
     const release = this.normalizeSeriesTitle(releaseName);
     const releaseNum = this.normalizeSequelRomanNumerals(release);
@@ -257,7 +258,20 @@ export class ReleaseFilter {
     const beforeEpisode = episodeDivider ? this.normalizeSeriesTitle(releaseName.slice(0, episodeDivider.index)) : "";
     const seasonStart = /^(?:(\d{1,2})(?:st|nd|rd|th) season|season (\d{1,2})|s(\d{1,2}))(?=e\d| |$)/;
     const subdivisionStart = /^(?:(\d{1,2}(?:st|nd|rd|th)(?: \d{1,2}(?:st|nd|rd|th))*) (stage|cour|part)|(stage|cour|part) (\d{1,2}))(?= |$)/;
-    const releaseSuffix = /^(?:\d{1,4}(?:v\d+)?|e(?:p(?:isode)?)? ?\d+(?:v\d+)?|第 ?\d+ ?話|\d{3,4}p|4k|batch|complete|collection|web|bd|bluray|hevc|av1|h264|x264|x265)(?: |$)/;
+    const releaseSuffix = /^(?:\d{1,4}(?:v\d+)?|e(?:p(?:isode)?)? ?\d+(?:v\d+)?|第 ?\d+ ?話|\d{3,4}p|\d{3,4}x\d{3,4}|4k|uhd|fhd|batch|complete|collection|web(?:rip|dl)?|bd(?:rip|remux)?|bluray|remux|dvdrip|hdtv|hevc|av1|avc|h264|x264|x265)(?: |$)/;
+    const movieTechnicalSuffix = /^(?:(?:19|20)\d{2}|\d{3,4}p|\d{3,4}x\d{3,4}|4k|uhd|fhd|batch|complete|collection|web(?:rip|dl)?|bd(?:rip|remux)?|bluray|remux|dvdrip|hdtv|hevc|av1|avc|h264|x264|x265|dual|multi|eng(?:lish)?|dub(?:bed)?|sub(?:bed)?)(?: |$)/;
+
+    const isAcceptedSuffix = (candidateSuffix: string): boolean => {
+      if (!candidateSuffix || releaseSuffix.test(candidateSuffix)) return true;
+      if (allowMovieTitle) {
+        const movieTag = candidateSuffix.match(/^(?:the )?(?:movie|film)(?: |$)/);
+        if (movieTag) {
+          const afterMovie = candidateSuffix.slice(movieTag[0].length).trimStart();
+          if (!afterMovie || movieTechnicalSuffix.test(afterMovie)) return true;
+        }
+      }
+      return false;
+    };
 
     const numberedPrefixes = knownTitles
       .map(raw => (raw ? this.extractNumberedPrefix(raw) : null))
@@ -292,9 +306,9 @@ export class ReleaseFilter {
           /^\d/.test(beforeEpisode.slice(fullEnd).trimStart()) ||
           /^\d{1,4} (?:(?:s\d{1,2} ?)?e(?:p(?:isode)?)? ?\d+)/.test(fullSuffix);
         if (!hasNumberBeforeEp) {
-          if (!fullSuffix || releaseSuffix.test(fullSuffix)) return true;
+          if (isAcceptedSuffix(fullSuffix)) return true;
           const afterFullPaired = consumePairedTitle(fullSuffix, false);
-          if (afterFullPaired !== fullSuffix && (!afterFullPaired || releaseSuffix.test(afterFullPaired))) return true;
+          if (afterFullPaired !== fullSuffix && isAcceptedSuffix(afterFullPaired)) return true;
         }
       }
 
@@ -340,11 +354,67 @@ export class ReleaseFilter {
         return false;
       }
 
-      if (!suffix || releaseSuffix.test(suffix)) return true;
+      if (isAcceptedSuffix(suffix)) return true;
       const afterPaired = consumePairedTitle(suffix, false);
-      return afterPaired !== suffix && (!afterPaired || releaseSuffix.test(afterPaired));
+      return afterPaired !== suffix && isAcceptedSuffix(afterPaired);
     });
     if (directMatch) return true;
+
+    // For confirmed standalone movies (totalExpectedEps === 1 / is_movie === 1), accept common Japanese/fansub
+    // movie title wrappers: leading "Gekijouban"/"Eiga" prefix and "<Franchise> Movie [N]: <Exact Subtitle>" infix.
+    if (allowMovieTitle) {
+      const movieCandidates = /^(?:gekijouban|eiga) /.test(release)
+        ? [release, release.replace(/^(?:gekijouban|eiga) /, "").trimStart()]
+        : [release];
+
+      // 1. Leading "Gekijouban " / "Eiga " before an exact canonical movie title
+      if (movieCandidates.length > 1) {
+        const strippedRelease = movieCandidates[1];
+        const matchedPrefixedMovie = knownTitles.some(raw => {
+          const title = this.normalizeSeriesTitle(raw ?? "");
+          if (!title) return false;
+          const end = this.seriesTitleEnd(strippedRelease, title);
+          if (end < 0) return false;
+          const suffix = strippedRelease.slice(end).trimStart();
+          if (isAcceptedSuffix(suffix)) return true;
+          const afterPaired = consumePairedTitle(suffix, false);
+          return afterPaired !== suffix && isAcceptedSuffix(afterPaired);
+        });
+        if (matchedPrefixedMovie) return true;
+      }
+
+      // 2. Subtitled movie infix: "<Franchise> Movie [N] - <Exact Subtitle>" or "<Franchise the Movie> [N] - <Exact Subtitle>"
+      const matchedMovieInfix = knownTitles.some(raw => {
+        if (!raw) return false;
+        const split = this.extractSubtitledFranchise(raw);
+        if (!split || split.hasExplicitSeason) return false;
+        const franchise = this.normalizeSeriesTitle(split.franchise);
+        const subtitle = this.normalizeSeriesTitle(split.subtitle);
+        if (franchise.length < 4 || / \d+$/.test(franchise)) return false;
+        if (subtitle.length < 4 || (!subtitle.includes(" ") && subtitle.length < 6)) return false;
+        if (/^(?:(?:part|cour|stage|season|vol(?:ume)?|movie|film|chapter|act) )?\d{1,2}$/.test(subtitle)) return false;
+
+        const franchiseEndsWithMovie = /\b(?:movie|film)$/.test(franchise);
+        for (const candidate of movieCandidates) {
+          const fEnd = this.seriesTitleEnd(candidate, franchise);
+          if (fEnd < 0) continue;
+          const afterFranchise = candidate.slice(fEnd).trimStart();
+          const infixMatch = franchiseEndsWithMovie
+            ? afterFranchise.match(/^[1-9]\d?(?= )/)
+            : afterFranchise.match(/^(?:the )?(?:movie|film)(?: [1-9]\d?)?(?= )/);
+          if (!infixMatch) continue;
+          const afterInfix = afterFranchise.slice(infixMatch[0].length).trimStart();
+          const sEnd = this.seriesTitleEnd(afterInfix, subtitle);
+          if (sEnd < 0) continue;
+          const suffix = afterInfix.slice(sEnd).trimStart();
+          if (isAcceptedSuffix(suffix)) return true;
+          const afterPaired = consumePairedTitle(suffix, false);
+          if (afterPaired !== suffix && isAcceptedSuffix(afterPaired)) return true;
+        }
+        return false;
+      });
+      if (matchedMovieInfix) return true;
+    }
 
     // Match swapped two-part colon titles when both halves are distinctive (e.g. "Steel Ball Run: JoJo no Kimyou na Bouken"
     // vs "JoJo no Kimyou na Bouken: Steel Ball Run" or "STEEL BALL RUN JoJo no Kimyou na Bouken 2nd - 3rd STAGE").
@@ -951,8 +1021,9 @@ export class ReleaseFilter {
     targetEp: number | string,
     langType: string,
     knownTitles?: (string | null | undefined)[],
+    totalExpectedEps?: number | null,
   ): boolean {
-    if (!this.matchesCandidateTitle(item, knownTitles)) return false;
+    if (!this.matchesCandidateTitle(item, knownTitles, totalExpectedEps)) return false;
     const parsed = this.parseTitle(item.title || "", knownTitles, item);
     if (parsed.isWeirdOrPromo || parsed.isUnsupportedContainer) return false;
     const seeders = item.seeders || 0;
@@ -1042,7 +1113,19 @@ export class ReleaseFilter {
     if (Number.isNaN(targetEpNum)) return false;
 
     if (!parsed.isBatch) {
-      if (parsed.singleEp === null) return false;
+      if (parsed.singleEp === null) {
+        // Standalone 1-episode / movie releases omit episode numbers from their titles.
+        // Only match when both the requested episode and total expected episodes are confirmed to be 1,
+        // and any provider episode index agrees (null/undefined or 1).
+        const indexed = this.providerEpisode(item);
+        return (
+          targetEpNum === 1 &&
+          totalExpectedEps === 1 &&
+          parsed.seasonNum === null &&
+          parsed.epRange === null &&
+          (indexed === undefined || indexed === 1)
+        );
+      }
       const indexed = this.providerEpisode(item);
       const relative = this.mappedRelativeEpisode(parsed, item, totalExpectedEps, knownTitles, expectedOffset);
       if ((parsed.relativeEpisode !== undefined && relative === undefined) ||
@@ -1086,7 +1169,7 @@ export class ReleaseFilter {
     totalExpectedEps?: number | null,
     expectedOffset?: number,
   ): number {
-    if (!this.matchesCandidateTitle(item, knownTitles)) return -10_000;
+    if (!this.matchesCandidateTitle(item, knownTitles, totalExpectedEps)) return -10_000;
     const parsed = this.parseTitle(item.title || "", knownTitles, item);
     const numFiles = item.num_files || 1;
     const seeders = item.seeders || 0;
@@ -1157,8 +1240,14 @@ export class ReleaseFilter {
         item.tsukihime_episode_no === targetEpNum &&
         !parsed.isBatch &&
         numFiles === 1;
+      const isStandaloneEpMatch =
+        targetEpNum === 1 &&
+        totalExpectedEps === 1 &&
+        parsed.singleEp === null &&
+        !parsed.isBatch &&
+        numFiles === 1;
       if (!parsed.isBatch && numFiles === 1 &&
-        (parsed.singleEp === targetEpNum || parsed.relativeEpisode === targetEpNum || isTsukihimeEpMatch)) {
+        (parsed.singleEp === targetEpNum || parsed.relativeEpisode === targetEpNum || isTsukihimeEpMatch || isStandaloneEpMatch)) {
         score += 120;
         if (isTsukihimeEpMatch) score += 15;
       } else if (parsed.isBatch || numFiles > 1) {
@@ -1185,12 +1274,17 @@ export class ReleaseFilter {
     return Boolean(item && (item.provider === "tsukihime" || Number(item.anidb_aid) > 0));
   }
 
-  private static matchesCandidateTitle(item: AnimeToshoItem, knownTitles?: (string | null | undefined)[]) {
+  private static matchesCandidateTitle(
+    item: AnimeToshoItem,
+    knownTitles?: (string | null | undefined)[],
+    totalExpectedEps?: number | null,
+  ) {
     const verified = this.isVerifiedProviderItem(item);
     return typeof item.title === "string" && Boolean(item.title.trim()) &&
       (!knownTitles?.length || this.matchesSeriesTitle(item.title, knownTitles, {
         allowUnmarkedSeason: verified,
         allowVerifiedSeason: verified,
+        allowMovieTitle: totalExpectedEps === 1,
       }));
   }
 
@@ -1253,7 +1347,7 @@ export class ReleaseFilter {
 
     const mappings = new Map<number, Set<number>>();
     for (const t of torrentList) {
-      if ((t.seeders || 0) <= 0 || !this.matchesCandidateTitle(t, knownTitles)) continue;
+      if ((t.seeders || 0) <= 0 || !this.matchesCandidateTitle(t, knownTitles, totalExpectedEps)) continue;
       const parsed = this.parseTitle(t.title || "", knownTitles, t);
       if (parsed.isBonusOrExtra || parsed.seasonNum === 0 || parsed.isWeirdOrPromo || parsed.isUnsupportedContainer) {
         continue;
@@ -1352,7 +1446,7 @@ export class ReleaseFilter {
         const p = this.parseTitle(item.title || "", knownTitles, item);
         if (langLowerForFilter === "sub" || !p.isEnglishDub || p.isDualAudio) return false;
       }
-      return this.matchesCandidateTitle(item, knownTitles);
+      return this.matchesCandidateTitle(item, knownTitles, totalExpectedEps);
     });
     const useStrictOffset = isSingleEpTarget && episodeOffset > 0 && strictEpisodeOffset;
     const candidatesToTry: (number | string)[] = useStrictOffset ? [target + episodeOffset] : [targetEp];
@@ -1472,6 +1566,7 @@ export class ReleaseFilter {
           if (relative === undefined && knownTitles?.length && !this.matchesSeriesTitle(t.title, knownTitles, {
             allowUnmarkedSeason: verifiedOffsetRelease,
             allowVerifiedSeason: verified,
+            allowMovieTitle: totalExpectedEps === 1,
           })) continue;
           const effectiveEpForFile = relative === target && parsed.singleEp !== null ? parsed.singleEp : candidateEp;
           const key = this.torrentKey(t);
@@ -1729,6 +1824,7 @@ export class ReleaseFilter {
       const titleMatch = {
         allowUnmarkedSeason: expected !== null && expected !== target,
         allowVerifiedSeason,
+        allowMovieTitle: totalExpectedEps === 1,
       };
       const trustedTorrentTitle = torrentTitle && this.matchesSeriesTitle(torrentTitle, knownTitles, titleMatch);
       const torrent = trustedTorrentTitle ? this.parseTitle(torrentTitle, knownTitles) : undefined;

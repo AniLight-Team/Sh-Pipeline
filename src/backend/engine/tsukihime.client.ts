@@ -404,7 +404,8 @@ export class TsukihimeClient {
       }
     }
     const episode = isId(options.targetEp) ? options.targetEp : null;
-    const episodeCount = options.episodeCount ?? anime?.total_episodes;
+    const episodeCount = options.episodeCount ?? anime?.total_episodes ?? (anime?.is_movie === 1 ? 1 : null);
+    const isMovieEntry = anime?.is_movie === 1 || episodeCount === 1;
     const maxPages = Math.max(1, Math.min(options.maxPages ?? 4, 8));
     const preferredPipeline = options.preferredPipeline ?? "vm_remux";
     const filters = languageFilters(options.langType);
@@ -441,6 +442,7 @@ export class TsukihimeClient {
         if (!ReleaseFilter.matchesSeriesTitle(entry.name, titles, {
           allowUnmarkedSeason: verifiedAnime,
           allowVerifiedSeason: verifiedAnime,
+          allowMovieTitle: isMovieEntry,
         })) continue;
         const item = this.toAnimeToshoItem(entry);
         if (!verifiedAnime) item.tsukihime_episode_no = null;

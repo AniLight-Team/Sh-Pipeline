@@ -711,8 +711,13 @@ export class PipelineEngineService {
     if (!isManualTorrent) {
       if (stagedTitles.some(title => typeof title === "string" && ReleaseFilter.hasWatermarkedSource(title))) return false;
       const knownTitles = job.knownTitles;
+      const allowMovieTitle = Number(job.metadata?.totalEpisodes) === 1;
       if (knownTitles?.length && stagedTitles.some(title => typeof title === "string" &&
-          !ReleaseFilter.matchesSeriesTitle(title, knownTitles, { allowUnmarkedSeason: true, allowVerifiedSeason: true }))) return false;
+          !ReleaseFilter.matchesSeriesTitle(title, knownTitles, {
+            allowUnmarkedSeason: true,
+            allowVerifiedSeason: true,
+            allowMovieTitle,
+          }))) return false;
     }
     const sq = job.stagedQualities || job.metadata?.stagedQualities;
     const paths = new Set<string>(job.stagedFilePath ? [job.stagedFilePath] : []);
@@ -1260,12 +1265,17 @@ export class PipelineEngineService {
       claimedWantedIdx = wantedIdx;
       const wantedFileBytes = Number(tFiles[wantedIdx]?.length || candidate.size || 0);
 
-      // Guardrail 2: Reject abnormally huge single files (> 8.5 GB) from batch torrents (allows up to 8.5 GB for BD Remux single episodes while blocking combined season files)
-      if ((isMarkedBatch || isMultiFile) && wantedFileBytes > 8.5 * 1024 * 1024 * 1024) {
+      // Guardrail 2: Reject abnormally huge single files from batch torrents (allows up to 8.5 GB for BD Remux
+      // single episodes while blocking combined season files; standalone movies allow up to 30 GB within the 56 GB staging cap).
+      const isStandaloneMovie = params.totalExpectedEps === 1 && episodeNumber === 1 && !isMarkedBatch;
+      const maxSingleFileBytes = isStandaloneMovie
+        ? 30 * 1024 * 1024 * 1024
+        : 8.5 * 1024 * 1024 * 1024;
+      if ((isMarkedBatch || isMultiFile) && wantedFileBytes > maxSingleFileBytes) {
         await transmission.releaseTorrentClaim(tId, wantedIdx, true, false).catch(() => {});
         tId = null;
         throw new TorrentEntryNotFoundException(
-          `Matched file in batch '${candidate.title}' is ${(wantedFileBytes / (1024 * 1024 * 1024)).toFixed(2)} GB (exceeds 8.5 GB single-episode safety threshold)`,
+          `Matched file in batch '${candidate.title}' is ${(wantedFileBytes / (1024 * 1024 * 1024)).toFixed(2)} GB (exceeds ${(maxSingleFileBytes / (1024 * 1024 * 1024)).toFixed(1)} GB single-${isStandaloneMovie ? "movie" : "episode"} safety threshold)`,
         );
       }
 
@@ -1861,6 +1871,8 @@ export class PipelineEngineService {
             }
             if (!totalExpectedEps && tsukiAnime.total_episodes && tsukiAnime.total_episodes >= job.episodeNumber) {
               totalExpectedEps = tsukiAnime.total_episodes;
+            } else if (!totalExpectedEps && tsukiAnime.is_movie === 1 && job.episodeNumber === 1) {
+              totalExpectedEps = 1;
             }
             const tsukiTitles = canonicalDiscoveryTitles({
               titleRomaji: tsukiAnime.title,

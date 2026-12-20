@@ -328,3 +328,105 @@ test("manualTorrent file matching selects single MKVs directly and isolates targ
     manualTorrent: true,
   }).get(8), [3, "[CustomFansub] Weird Pack - 08.mkv"]);
 });
+
+test("standalone 1-episode movies discover SUB and DUB releases without episode numbers while preserving strict guardrails", () => {
+  const knownTitles = [
+    "Tensei Shitara Slime Datta Ken: Soukai no Namida-hen",
+    "That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea",
+    "劇場版 転生したらスライムだった件 蒼海の涙編",
+    "Tensura Movie 2",
+  ];
+  const make = (id: number, title: string, extra: Partial<AnimeToshoItem> = {}): AnimeToshoItem => ({
+    id,
+    title,
+    info_hash: id.toString(16).padStart(40, "0"),
+    provider: "tsukihime",
+    tsukihime_id: id,
+    tsukihime_episode_no: null,
+    num_files: 1,
+    seeders: 25,
+    audiolangs: ["ja"],
+    sublangs: ["en"],
+    ...extra,
+  });
+
+  const releases: AnimeToshoItem[] = [
+    make(16232, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [1080p CR WEB-DL AVC AAC][MultiSub][8A12EE4B]", { seeders: 153, group_name: "Erai-raws" }),
+    make(16233, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [720p CR WEB-DL AVC AAC][MultiSub][EE4A2D09]", { seeders: 38, group_name: "Erai-raws" }),
+    make(16234, "[Erai-raws] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen (2026) [480p CR WEB-DL AVC AAC][MultiSub][BD471577]", { seeders: 9, group_name: "Erai-raws" }),
+    make(16376, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 2 - Soukai no Namida-hen (1080p) [F0730223].mkv", { seeders: 781, group_name: "SubsPlease" }),
+    make(16369, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 2 - Soukai no Namida-hen (720p) [02036165].mkv", { seeders: 168, group_name: "SubsPlease" }),
+    make(16364, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 2 - Soukai no Namida-hen (480p) [449A20D6].mkv", { seeders: 11, group_name: "SubsPlease" }),
+    make(16238, "[ToonsHub] That Time I Got Reincarnated as a Slime the Movie Tears of the Azure Sea (2026) 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)", { seeders: 133, audiolangs: ["ja", "en"], group_name: "ToonsHub" }),
+    make(16248, "[Yameii] That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea (2026) [English Dub] [CR WEB-DL 1080p H264 AAC] [F8CA33E6]", { seeders: 72, audiolangs: ["en-US"], sublangs: ["en-US"], group_name: "Yameii" }),
+    make(16247, "[Yameii] That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea (2026) [English Dub] [CR WEB-DL 720p H264 AAC] [72E6F960]", { seeders: 9, audiolangs: ["en-US"], sublangs: ["en-US"], group_name: "Yameii" }),
+    make(35593, "[Beatrice-Raws] Tensei Shitara Slime Datta Ken - Soukai no Namida Hen [BDRip 1920x1080 HEVC TrueHD FLAC] | That Time I Got Reincarnated as a Slime the Movie: Tears of the Azure Sea", { seeders: 23, group_name: "Beatrice-Raws" }),
+    make(16643, "[Judas] Gekijouban Tensei Shitara Slime Datta Ken Soukai no Namida Hen (That Time I Got Reincarnated as a Slime the Movie Tears of the Azure Sea) [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Movie)", { seeders: 18, audiolangs: ["ja", "en"], group_name: "Judas" }),
+    // Invalid / wrong-movie / wrong-episode releases that MUST be rejected:
+    make(90001, "[SubsPlease] Tensei shitara Slime Datta Ken Movie 1 - Guren no Kizuna-hen (1080p) [11111111].mkv", { seeders: 500 }),
+    make(90002, "[Onalrie] Tensei Shitara Slime Datta Ken Soukai no Namida-hen - E02 [1080p WEBRip AV1]", { seeders: 50 }),
+    make(90003, "[Group] Tensei Shitara Slime Datta Ken: Soukai no Namida-hen [1080p]", { seeders: 50, tsukihime_episode_no: 2 }),
+  ];
+
+  // SUB picks Tier 1 h264_multi (Erai-raws / SubsPlease) with all 3 qualities and never includes Yameii dub-only or wrong movies/ep 2
+  const subBundles = ReleaseFilter.selectTopCandidateBundles(releases, 1, "sub", {
+    knownTitles,
+    totalExpectedEps: 1,
+    maxBundles: 10,
+  });
+  assert.ok(subBundles.length >= 4);
+  assert.equal(subBundles[0].selectionTier, "h264_multi");
+  assert.equal(subBundles[0].pipelineType, "vm_remux");
+  assert.deepEqual(Object.keys(subBundles[0].qualities).sort(), ["1080p", "480p", "720p"]);
+  assert.ok(subBundles.some(b => b.groupLower === "erai-raws" && b.selectionTier === "h264_multi"));
+  assert.ok(subBundles.some(b => b.groupLower === "subsplease" && b.selectionTier === "h264_multi"));
+  assert.ok(subBundles.some(b => b.groupLower === "beatrice-raws" && b.pipelineType === "kaggle_gpu"));
+  assert.ok(subBundles.some(b => b.groupLower === "judas" && b.pipelineType === "kaggle_gpu"));
+  assert.equal(subBundles.some(b => b.groupLower === "yameii"), false);
+  assert.equal(subBundles.some(b => [90001, 90002, 90003].includes(b.primaryEntry.item.id ?? 0)), false);
+
+  // DUB picks Tier 1 Yameii (1080p + 720p) ahead of Tier 2 ToonsHub Dual-Audio and Tier 3 Judas Dual-Audio
+  const dubBundles = ReleaseFilter.selectTopCandidateBundles(releases, 1, "dub", {
+    knownTitles,
+    totalExpectedEps: 1,
+    maxBundles: 10,
+  });
+  assert.ok(dubBundles.length >= 3);
+  assert.equal(dubBundles[0].groupLower, "yameii");
+  assert.equal(dubBundles[0].selectionTier, "h264_multi");
+  assert.deepEqual(Object.keys(dubBundles[0].qualities).sort(), ["1080p", "720p"]);
+  assert.ok(dubBundles.some(b => b.groupLower === "toonshub" && b.pipelineType === "vm_remux"));
+  assert.ok(dubBundles.some(b => b.groupLower === "judas" && b.pipelineType === "kaggle_gpu"));
+
+  // Strict guardrails: multi-episode and unknown-length shows MUST still reject unnumbered releases
+  assert.deepEqual(ReleaseFilter.selectTopCandidateBundles(releases, 1, "sub", {
+    knownTitles,
+    totalExpectedEps: 12,
+  }), []);
+  assert.deepEqual(ReleaseFilter.selectTopCandidateBundles(releases, 1, "sub", {
+    knownTitles,
+    totalExpectedEps: null,
+  }), []);
+  assert.deepEqual(ReleaseFilter.selectTopCandidateBundles(releases, 2, "sub", {
+    knownTitles,
+    totalExpectedEps: 1,
+  }), []);
+
+  // Movie title rules never leak onto TV series or confuse Movie 2 with Movie 1
+  assert.equal(
+    ReleaseFilter.matchesSeriesTitle("[Erai-raws] Example Anime - Movie [1080p]", ["Example Anime"]),
+    false,
+  );
+  assert.equal(
+    ReleaseFilter.matchesSeriesTitle("[Erai-raws] Example Anime - Movie [1080p]", ["Example Anime"], { allowMovieTitle: true }),
+    true,
+  );
+  assert.equal(
+    ReleaseFilter.matchesSeriesTitle("[Erai-raws] Example Anime - Movie 2 [1080p]", ["Example Anime"], { allowMovieTitle: true }),
+    false,
+  );
+  assert.equal(
+    ReleaseFilter.matchesSeriesTitle("[SubsPlease] Example Anime Movie 2 - Part 1 (1080p)", ["Example Anime: Part 1"], { allowMovieTitle: true }),
+    false,
+  );
+});
