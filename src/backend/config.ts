@@ -45,7 +45,7 @@ export const CAPTIONS_R2_BUCKET_NAME = process.env.CAPTIONS_R2_BUCKET_NAME || "c
 export const DEFAULT_SUBTITLE_PUBLIC_BASE = (
   process.env.CAPTIONS_PUBLIC_BASE_URL ||
   process.env.SUBTITLE_PUBLIC_BASE_URL ||
-  "https://subtl.satella.buzz"
+  "https://subtl.satella.online"
 ).replace(/\/+$/, "");
 
 // ── Transmission RPC Configuration ─────────────────────────────
