@@ -26,5 +26,5 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
 
           script: |
-            bash /root/deploy_pipeline.sh
+            /srv/infra/scripts/coolify-deploy.sh sh-pipeline
 
